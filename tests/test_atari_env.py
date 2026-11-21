@@ -49,7 +49,7 @@ def test_preset_values():
     assert (paper.episodic_life, paper.max_episode_steps, paper.noop_max, paper.fire_reset, paper.stack_padding) == (
         False, 4500, 0, False, "zeros")
     assert (cleanrl.episodic_life, cleanrl.max_episode_steps, cleanrl.noop_max, cleanrl.fire_reset,
-            cleanrl.stack_padding) == (True, 27000, 30, True, "first_frame")
+            cleanrl.stack_padding) == (True, 108000, 30, True, "first_frame")
     for cfg in (paper, cleanrl):  # shared settings
         assert (cfg.frame_skip, cfg.stack_num, cfg.img_size, cfg.repeat_action_probability,
                 cfg.full_action_space) == (4, 4, 84, 0.25, False)

@@ -98,7 +98,7 @@ class Args:
     # PORT: environment settings (see atari_env.py). The preset sets all of them;
     # each one below overrides the preset if given.
     env_preset: Literal["paper", "cleanrl"] = "paper"
-    """"paper": original RND code (episode ends at game over, 4500-step cap, no noop/fire reset, zero-padded stack); "cleanrl": envpool as in the reference script"""
+    """"paper": original RND code (episode ends at game over, 4500-step cap, no noop/fire reset, zero-padded stack); "cleanrl": envpool 0.6.6 as in the reference script (life loss ends the episode, 108000-step cap, noop + fire reset, first-frame padding)"""
     episodic_life: Optional[bool] = None
     """override: a lost life ends the episode"""
     max_episode_steps: Optional[int] = None

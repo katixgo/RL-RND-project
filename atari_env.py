@@ -10,7 +10,8 @@ Two presets select the environment settings:
             zero-padded frame stack after a reset.
 - `cleanrl`: exactly envpool's behaviour with the arguments of the reference script
             (`episodic_life=True`): a life loss ends the episode (the game continues), cap of
-            27,000 agent steps, 1-30 noops plus FIRE at reset, frame stack filled with the
+            108,000 agent steps (envpool 0.6.6, the version CleanRL pins; newer envpool
+            versions use 27,000), 1-30 noops plus FIRE at reset, frame stack filled with the
             first frame after a game reset.
 
 Common to both: frame skip 4 with max-pooling over the last two frames, grayscale via the ALE
@@ -76,10 +77,11 @@ PRESETS = {
     "paper": AtariConfig(
         episodic_life=False, max_episode_steps=4500, noop_max=0, fire_reset=False, stack_padding="zeros"
     ),
-    # envpool AtariEnvFns::DefaultConfig + registration.py (max_episode_steps=27000)
+    # envpool 0.6.6 (pinned by CleanRL, see reference/pyproject.toml): AtariEnvFns::DefaultConfig
+    # + atari/registration.py (max_episode_steps=108000 agent steps; 27000 since envpool 0.7)
     # + the arguments of envpool.make in the reference script.
     "cleanrl": AtariConfig(
-        episodic_life=True, max_episode_steps=27000, noop_max=30, fire_reset=True, stack_padding="first_frame"
+        episodic_life=True, max_episode_steps=108000, noop_max=30, fire_reset=True, stack_padding="first_frame"
     ),
 }
 
