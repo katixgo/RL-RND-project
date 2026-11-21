@@ -112,6 +112,16 @@ class Args:
     vector_mode: Literal["async", "sync"] = "async"
     """"async": one process per env; "sync": all envs in the main process (for debugging)"""
 
+    # PORT: checkpointing
+    checkpoint_dir: str = "checkpoints"
+    """checkpoints are saved to <checkpoint_dir>/<run_name>/latest.pt"""
+    checkpoint_every: int = 50
+    """save a checkpoint every N iterations (0: only at the end / at --stop-after-iterations)"""
+    resume: Optional[str] = None
+    """resume from a checkpoint file or a run's checkpoint directory; all other settings are taken from the checkpoint except those in RESUME_OVERRIDABLE"""
+    stop_after_iterations: Optional[int] = None
+    """save a checkpoint and exit after this many iterations in this process (e.g. for cluster time limits)"""
+
     # to be filled in runtime
     batch_size: int = 0
     """the batch size (computed in runtime)"""
@@ -327,12 +337,79 @@ def finished_games(infos: dict):
         yield i, stats
 
 
+# PORT: checkpointing -------------------------------------------------------------------------
+# Settings that may differ when resuming (they don't change the algorithm).
+RESUME_OVERRIDABLE = ("resume", "device", "cuda", "vector_mode", "checkpoint_dir", "checkpoint_every",
+                      "stop_after_iterations")
+
+
+def rms_state(rms: RunningMeanStd) -> dict:
+    return {"mean": rms.mean, "var": rms.var, "count": rms.count}
+
+
+def load_rms_state(rms: RunningMeanStd, state: dict):
+    rms.mean, rms.var, rms.count = state["mean"], state["var"], state["count"]
+
+
+def rng_states(device: torch.device) -> dict:
+    states = {"python": random.getstate(), "numpy": np.random.get_state(), "torch": torch.get_rng_state()}
+    if device.type == "cuda":
+        states["cuda"] = torch.cuda.get_rng_state_all()
+    elif device.type == "mps":
+        states["mps"] = torch.mps.get_rng_state()
+    return states
+
+
+def load_rng_states(states: dict, device: torch.device):
+    random.setstate(states["python"])
+    np.random.set_state(states["numpy"])
+    torch.set_rng_state(states["torch"])
+    if device.type == "cuda" and "cuda" in states and len(states["cuda"]) == torch.cuda.device_count():
+        torch.cuda.set_rng_state_all(states["cuda"])
+    elif device.type == "mps" and "mps" in states:
+        torch.mps.set_rng_state(states["mps"])
+    else:
+        print("warning: GPU random state not restored (different device type than when saved)")
+
+
+def resolve_checkpoint_path(path: str) -> str:
+    return os.path.join(path, "latest.pt") if os.path.isdir(path) else path
+
+
+def save_checkpoint(path: str, state: dict):
+    """Write to a temporary file first, so an interruption never leaves a broken checkpoint."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp_path = path + ".tmp"
+    torch.save(state, tmp_path)
+    os.replace(tmp_path, path)
+
+
 if __name__ == "__main__":
     args = tyro.cli(Args)
-    args.batch_size = int(args.num_envs * args.num_steps)
-    args.minibatch_size = int(args.batch_size // args.num_minibatches)
-    args.num_iterations = args.total_timesteps // args.batch_size
-    run_name = f"{args.env_id}__{args.exp_name}__{args.seed}__{int(time.time())}"
+    checkpoint = None
+    if args.resume:
+        # PORT: resume with the saved settings (only RESUME_OVERRIDABLE may change)
+        checkpoint_path = resolve_checkpoint_path(args.resume)
+        # weights_only=False: the checkpoint also holds numpy arrays and RNG states. Only load
+        # checkpoints you created yourself.
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        keep = {k: getattr(args, k) for k in RESUME_OVERRIDABLE}
+        defaults = vars(Args())
+        ignored = [
+            k for k, v in vars(args).items()
+            if k not in RESUME_OVERRIDABLE and v != defaults[k] and v != checkpoint["args"].get(k)
+        ]
+        if ignored:
+            print(f"warning: resuming uses the checkpoint's settings; ignoring command-line values for {ignored}")
+        args = Args(**{**checkpoint["args"], **keep})
+        run_name = checkpoint["run_name"]
+        print(f"resuming {run_name} from {checkpoint_path} (iteration {checkpoint['update']}, global_step {checkpoint['global_step']})")
+    else:
+        args.batch_size = int(args.num_envs * args.num_steps)
+        args.minibatch_size = int(args.batch_size // args.num_minibatches)
+        args.num_iterations = args.total_timesteps // args.batch_size
+        run_name = f"{args.env_id}__{args.exp_name}__{args.seed}__{int(time.time())}"
+    checkpoint_path = os.path.join(args.checkpoint_dir, run_name, "latest.pt")
     # PORT: resolve the environment preset and overrides
     env_config = make_config(
         args.env_preset,
@@ -353,13 +430,20 @@ if __name__ == "__main__":
             name=run_name,
             monitor_gym=True,
             save_code=True,
+            # PORT: continue the same wandb run when resuming
+            id=checkpoint.get("wandb_id") if checkpoint else None,
+            resume="allow" if checkpoint else None,
         )
-    writer = SummaryWriter(f"runs/{run_name}")
-    writer.add_text(
-        "hyperparameters",
-        "|param|value|\n|-|-|\n%s" % ("\n".join([f"|{key}|{value}|" for key, value in vars(args).items()])),
-    )
-    writer.add_text("env_config", describe(env_config))
+    if checkpoint is None:
+        writer = SummaryWriter(f"runs/{run_name}")
+        writer.add_text(
+            "hyperparameters",
+            "|param|value|\n|-|-|\n%s" % ("\n".join([f"|{key}|{value}|" for key, value in vars(args).items()])),
+        )
+        writer.add_text("env_config", describe(env_config))
+    else:
+        # PORT: same log directory; drop events a crashed run logged after the checkpoint
+        writer = SummaryWriter(f"runs/{run_name}", purge_step=checkpoint["global_step"] + 1)
 
     # TRY NOT TO MODIFY: seeding
     random.seed(args.seed)
@@ -403,30 +487,50 @@ if __name__ == "__main__":
 
     # TRY NOT TO MODIFY: start the game
     global_step = 0
+    start_update = 1
+    if checkpoint is not None:
+        # PORT: restore everything needed to continue unchanged
+        agent.load_state_dict(checkpoint["agent"])
+        rnd_model.load_state_dict(checkpoint["rnd_model"])  # predictor and the fixed target
+        optimizer.load_state_dict(checkpoint["optimizer"])
+        load_rms_state(obs_rms, checkpoint["obs_rms"])
+        load_rms_state(reward_rms, checkpoint["reward_rms"])
+        discounted_reward.rewems = checkpoint["reward_filter"]
+        avg_returns.extend(checkpoint["avg_returns"])
+        all_rooms.update(checkpoint["all_rooms"])
+        global_step = checkpoint["global_step"]
+        start_update = checkpoint["update"] + 1
+    start_global_step = global_step
     start_time = time.time()
-    next_obs, _ = envs.reset(seed=args.seed)  # PORT: env i is seeded with seed + i
+    # PORT: env i is seeded with seed + i. The emulator state is not checkpointed: after a resume
+    # all envs start new games (seeded differently, so they don't replay the first episodes).
+    env_seed = args.seed if checkpoint is None else args.seed + checkpoint["update"] * args.num_envs
+    next_obs, _ = envs.reset(seed=env_seed)
     next_obs = torch.from_numpy(next_obs).to(device)
     next_done = torch.zeros(args.num_envs).to(device)
     num_updates = args.total_timesteps // args.batch_size
 
-    print("Start to initialize observation normalization parameter.....")
-    # PORT: preallocated uint8 buffer instead of a Python list; int frames -> float64 statistics as before
-    next_ob = np.zeros((args.num_steps * args.num_envs, 1, 84, 84), dtype=np.uint8)
-    for step in range(args.num_steps * args.num_iterations_obs_norm_init):
-        acs = np.random.randint(0, envs.single_action_space.n, size=(args.num_envs,))
-        s, r, term, trunc, _ = envs.step(acs)
-        pos = (step % args.num_steps) * args.num_envs
-        next_ob[pos : pos + args.num_envs] = s[:, 3:4]
+    if checkpoint is None:
+        print("Start to initialize observation normalization parameter.....")
+        # PORT: preallocated uint8 buffer instead of a Python list; int frames -> float64 statistics as before
+        next_ob = np.zeros((args.num_steps * args.num_envs, 1, 84, 84), dtype=np.uint8)
+        for step in range(args.num_steps * args.num_iterations_obs_norm_init):
+            acs = np.random.randint(0, envs.single_action_space.n, size=(args.num_envs,))
+            s, r, term, trunc, _ = envs.step(acs)
+            pos = (step % args.num_steps) * args.num_envs
+            next_ob[pos : pos + args.num_envs] = s[:, 3:4]
 
-        if (step + 1) % args.num_steps == 0:
-            obs_rms.update(next_ob.astype(np.float64))
-    print("End to initialize...")
+            if (step + 1) % args.num_steps == 0:
+                obs_rms.update(next_ob.astype(np.float64))
+        print("End to initialize...")
+        # Note (unchanged from the original): next_obs still holds the observation from envs.reset(),
+        # not the one the random agent left the envs in, so the first transition of the first rollout
+        # starts from a stale observation.
+    else:
+        load_rng_states(checkpoint["rng"], device)  # last, after everything that consumes random numbers
     normalize_obs = ObsNormalizer(obs_rms, device)
-    # Note (unchanged from the original): next_obs still holds the observation from envs.reset(),
-    # not the one the random agent left the envs in, so the first transition of the first rollout
-    # starts from a stale observation.
 
-    for update in range(1, num_updates + 1):
+    for update in range(start_update, num_updates + 1):
         # Annealing the rate if instructed to do so.
         if args.anneal_lr:
             frac = 1.0 - (update - 1.0) / num_updates
@@ -635,8 +739,37 @@ if __name__ == "__main__":
         writer.add_scalar("losses/old_approx_kl", old_approx_kl.item(), global_step)
         writer.add_scalar("losses/fwd_loss", forward_loss.item(), global_step)
         writer.add_scalar("losses/approx_kl", approx_kl.item(), global_step)
-        print("SPS:", int(global_step / (time.time() - start_time)))
-        writer.add_scalar("charts/SPS", int(global_step / (time.time() - start_time)), global_step)
+        # PORT: SPS of this process (identical to the original for a run that was not resumed)
+        sps = int((global_step - start_global_step) / (time.time() - start_time))
+        print("SPS:", sps)
+        writer.add_scalar("charts/SPS", sps, global_step)
+
+        # PORT: checkpointing
+        stop = args.stop_after_iterations is not None and update - start_update + 1 >= args.stop_after_iterations
+        if (args.checkpoint_every and update % args.checkpoint_every == 0) or update == num_updates or stop:
+            save_checkpoint(
+                checkpoint_path,
+                {
+                    "args": vars(args),
+                    "run_name": run_name,
+                    "update": update,
+                    "global_step": global_step,
+                    "agent": agent.state_dict(),
+                    "rnd_model": rnd_model.state_dict(),
+                    "optimizer": optimizer.state_dict(),
+                    "obs_rms": rms_state(obs_rms),
+                    "reward_rms": rms_state(reward_rms),
+                    "reward_filter": discounted_reward.rewems,
+                    "avg_returns": list(avg_returns),
+                    "all_rooms": sorted(all_rooms),
+                    "rng": rng_states(device),
+                    "wandb_id": wandb.run.id if args.track else None,
+                },
+            )
+            print(f"checkpoint saved: {checkpoint_path} (iteration {update})")
+        if stop:
+            print(f"stopping after {args.stop_after_iterations} iterations; resume with --resume {checkpoint_path}")
+            break
 
     envs.close()
     writer.close()
