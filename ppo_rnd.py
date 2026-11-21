@@ -78,6 +78,8 @@ class Args:
     """the maximum norm for the gradient clipping"""
     target_kl: Optional[float] = None
     """the target KL divergence threshold"""
+    adam_eps: float = 1e-5
+    """PORT: epsilon of the Adam optimizer (original: hard-coded 1e-5; OpenAI RND code: 1e-8)"""
 
     # RND arguments
     update_proportion: float = 0.25
@@ -90,6 +92,8 @@ class Args:
     """Intrinsic reward discount rate"""
     num_iterations_obs_norm_init: int = 50
     """number of iterations to initialize the observations normalization parameters"""
+    int_reward_norm: Literal["cleanrl", "paper"] = "cleanrl"
+    """PORT: intrinsic reward normalization. "cleanrl": as the original (the discounted-return filter runs over the env axis, statistics counted per env); "paper": OpenAI RND code (filter runs over time, statistics over all rewards)"""
 
     # PORT: environment settings (see atari_env.py). The preset sets all of them;
     # each one below overrides the preset if given.
@@ -377,7 +381,7 @@ if __name__ == "__main__":
     optimizer = optim.Adam(
         combined_parameters,
         lr=args.learning_rate,
-        eps=1e-5,
+        eps=args.adam_eps,  # PORT: was hard-coded 1e-5 (still the default)
     )
 
     reward_rms = RunningMeanStd()
@@ -480,15 +484,23 @@ if __name__ == "__main__":
                 )
                 writer.add_scalar("charts/episodic_length", ep["l"], global_step)
 
-        curiosity_reward_per_env = np.array(
-            [discounted_reward.update(reward_per_step) for reward_per_step in curiosity_rewards.cpu().data.numpy().T]
-        )
-        mean, std, count = (
-            np.mean(curiosity_reward_per_env),
-            np.std(curiosity_reward_per_env),
-            len(curiosity_reward_per_env),
-        )
-        reward_rms.update_from_moments(mean, std**2, count)
+        if args.int_reward_norm == "cleanrl":
+            # Original code. curiosity_rewards has shape (num_steps, num_envs), so `.T` iterates
+            # over the envs: the filter discounts across the env axis, and count = num_envs.
+            curiosity_reward_per_env = np.array(
+                [discounted_reward.update(reward_per_step) for reward_per_step in curiosity_rewards.cpu().data.numpy().T]
+            )
+            mean, std, count = (
+                np.mean(curiosity_reward_per_env),
+                np.std(curiosity_reward_per_env),
+                len(curiosity_reward_per_env),
+            )
+            reward_rms.update_from_moments(mean, std**2, count)
+        else:
+            # PORT: OpenAI RND code (ppo_agent.py, PpoAgent.update): the buffer there is
+            # (nenvs, nsteps), so its `.T` iterates over time; statistics over all values.
+            rffs_int = np.array([discounted_reward.update(rews) for rews in curiosity_rewards.cpu().numpy()])
+            reward_rms.update(rffs_int.ravel())
 
         curiosity_rewards /= np.sqrt(reward_rms.var)
 
