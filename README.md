@@ -225,6 +225,10 @@ torch 2.4.1, Python 3.10).
 
 **Reference (Linux or WSL2 terminal, in the repository's `reference/` folder):**
 
+On Windows, open a WSL terminal first (type `wsl` in PowerShell) and go to the repository,
+e.g. `cd /mnt/c/Users/<you>/.../RL-RND-project`. Don't send the commands through
+`wsl -- ...` from PowerShell or Git Bash: the Windows shell then changes `$seed` and the paths.
+
 ```bash
 curl -LsSf https://astral.sh/uv/install.sh | sh     # once, if uv is not installed
 cd reference
