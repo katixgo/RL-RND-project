@@ -92,8 +92,8 @@ class Args:
     """Intrinsic reward discount rate"""
     num_iterations_obs_norm_init: int = 50
     """number of iterations to initialize the observations normalization parameters"""
-    int_reward_norm: Literal["cleanrl", "paper"] = "cleanrl"
-    """PORT: intrinsic reward normalization. "cleanrl": as the original (the discounted-return filter runs over the env axis, statistics counted per env); "paper": OpenAI RND code (filter runs over time, statistics over all rewards)"""
+    int_reward_norm: Literal["paper", "cleanrl"] = "paper"
+    """PORT: intrinsic reward normalization. "paper" (default): OpenAI RND code (discounted-return filter runs over time, statistics over all rewards); "cleanrl": as the original script (filter runs over the env axis, statistics counted per env)"""
 
     # PORT: environment settings (see atari_env.py). The preset sets all of them;
     # each one below overrides the preset if given.
@@ -267,6 +267,33 @@ class RewardForwardFilter:
         else:
             self.rewems = self.rewems * self.gamma + rews
         return self.rewems
+
+
+def update_int_reward_rms(curiosity_rewards: np.ndarray, discounted_reward: RewardForwardFilter,
+                          reward_rms: RunningMeanStd, mode: str):
+    """PORT: update the intrinsic-reward statistics with the rollout's rewards (num_steps, num_envs).
+
+    "paper" (default): OpenAI RND code (ppo_agent.py, PpoAgent.update). Its buffer is
+    (nenvs, nsteps), so `.T` iterates over time: the forward filter accumulates the discounted
+    intrinsic return of each env over time; statistics over all num_steps * num_envs values.
+    "cleanrl": the reference script. Its buffer is (num_steps, num_envs), so the same `.T`
+    iterates over the envs: the filter discounts across the env axis, and count = num_envs.
+    """
+    if mode == "paper":
+        rffs_int = np.array([discounted_reward.update(rews) for rews in curiosity_rewards])
+        reward_rms.update(rffs_int.ravel())
+    elif mode == "cleanrl":
+        curiosity_reward_per_env = np.array(
+            [discounted_reward.update(reward_per_step) for reward_per_step in curiosity_rewards.T]
+        )
+        mean, std, count = (
+            np.mean(curiosity_reward_per_env),
+            np.std(curiosity_reward_per_env),
+            len(curiosity_reward_per_env),
+        )
+        reward_rms.update_from_moments(mean, std**2, count)
+    else:
+        raise ValueError(f"unknown int_reward_norm {mode!r}")
 
 
 # PORT: device selection CUDA > Apple MPS > CPU, with override.
@@ -588,23 +615,7 @@ if __name__ == "__main__":
                 )
                 writer.add_scalar("charts/episodic_length", ep["l"], global_step)
 
-        if args.int_reward_norm == "cleanrl":
-            # Original code. curiosity_rewards has shape (num_steps, num_envs), so `.T` iterates
-            # over the envs: the filter discounts across the env axis, and count = num_envs.
-            curiosity_reward_per_env = np.array(
-                [discounted_reward.update(reward_per_step) for reward_per_step in curiosity_rewards.cpu().data.numpy().T]
-            )
-            mean, std, count = (
-                np.mean(curiosity_reward_per_env),
-                np.std(curiosity_reward_per_env),
-                len(curiosity_reward_per_env),
-            )
-            reward_rms.update_from_moments(mean, std**2, count)
-        else:
-            # PORT: OpenAI RND code (ppo_agent.py, PpoAgent.update): the buffer there is
-            # (nenvs, nsteps), so its `.T` iterates over time; statistics over all values.
-            rffs_int = np.array([discounted_reward.update(rews) for rews in curiosity_rewards.cpu().numpy()])
-            reward_rms.update(rffs_int.ravel())
+        update_int_reward_rms(curiosity_rewards.cpu().numpy(), discounted_reward, reward_rms, args.int_reward_norm)
 
         curiosity_rewards /= np.sqrt(reward_rms.var)
 

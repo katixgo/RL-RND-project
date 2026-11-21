@@ -122,21 +122,34 @@ last column.
 | Extrinsic value loss | clipped | unclipped | `--no-clip-vloss` |
 | Value-loss weight | 0.5 · 0.5 · MSE | 0.5 · MSE | `--vf-coef 1.0` |
 | Adam epsilon | 1e-5 | 1e-8 (TensorFlow default) | `--adam-eps 1e-8` |
-| Intrinsic-reward normalization | forward filter over the **env** axis² | forward filter over **time** | `--int-reward-norm paper` |
 
 ¹ The original code computes a clipped gradient but then applies the unclipped one, and
 `run_atari.py` sets `max_grad_norm=0` anyway.
-² In CleanRL, `curiosity_rewards` has shape `(num_steps, num_envs)` and the script iterates
-over its transpose, so `RewardForwardFilter` discounts across environments instead of over
-time, and the statistics are counted per environment. In the original code the buffer is
-`(nenvs, nsteps)`, so the same loop runs over time.
 
 All original-code settings together:
 
 ```bash
 uv run python ppo_rnd.py --no-anneal-lr --max-grad-norm 0 --no-norm-adv --no-clip-vloss \
-    --vf-coef 1.0 --adam-eps 1e-8 --int-reward-norm paper
+    --vf-coef 1.0 --adam-eps 1e-8
 ```
+
+### Intrinsic-reward normalization (`--int-reward-norm`, default differs from CleanRL)
+
+RND divides the intrinsic rewards by a running estimate of the standard deviation of the
+discounted intrinsic return. `RewardForwardFilter` computes that return, and `RunningMeanStd`
+tracks its statistics.
+
+- `paper` (**default**): as in the original RND code. For each environment, the filter
+  accumulates the discounted return **over time**. The statistics count all
+  `num_steps × num_envs` values.
+- `cleanrl`: as in the reference script. `curiosity_rewards` has shape
+  `(num_steps, num_envs)`, and the script iterates over its transpose. So the filter
+  discounts **across environments** instead of over time, and each rollout counts as
+  `num_envs` values. This looks like a bug: the original code uses the same loop, but on a
+  `(nenvs, nsteps)` buffer.
+
+Because this is part of RND itself, the default follows the paper. Use
+`--int-reward-norm cleanrl` to reproduce the reference script, e.g. for verification.
 
 Further differences between CleanRL and the original code. These are documented only and
 **not** switchable:
@@ -224,16 +237,17 @@ for seed in 1 2 3; do
 done
 ```
 
-**Port (any OS, repository root), identical settings and seeds, `cleanrl` preset:**
+**Port (any OS, repository root), identical settings and seeds.** Use the `cleanrl` environment
+preset **and** CleanRL's intrinsic-reward normalization:
 
 ```bash
 for seed in 1 2 3; do
-  uv run python ppo_rnd.py --env-preset cleanrl --env-id MontezumaRevenge-v5 --seed $seed \
-      --num-envs 8 --total-timesteps 50000 --exp-name port
+  uv run python ppo_rnd.py --env-preset cleanrl --int-reward-norm cleanrl --env-id MontezumaRevenge-v5 \
+      --seed $seed --num-envs 8 --total-timesteps 50000 --exp-name port
 done
 ```
 
-(PowerShell: `foreach ($seed in 1,2,3) { uv run python ppo_rnd.py --env-preset cleanrl --seed $seed --num-envs 8 --total-timesteps 50000 --exp-name port }`)
+(PowerShell: `foreach ($seed in 1,2,3) { uv run python ppo_rnd.py --env-preset cleanrl --int-reward-norm cleanrl --env-id MontezumaRevenge-v5 --seed $seed --num-envs 8 --total-timesteps 50000 --exp-name port }`)
 
 **Compare (repository root):**
 
@@ -258,8 +272,13 @@ Expected differences in the logged curves, caused by envpool and not by the algo
 
 ## 4. Differences between the port and the reference script
 
-The intended deviation is the default environment preset (`paper` instead of envpool's
-settings). With `--env-preset cleanrl` the remaining differences are:
+There are two intended deviations, both defaults that follow the paper:
+
+- the environment preset (`paper` instead of envpool's settings)
+- the intrinsic-reward normalization (`paper` instead of CleanRL's filter over the env axis,
+  see above)
+
+With `--env-preset cleanrl --int-reward-norm cleanrl`, the remaining differences are:
 
 1. **Environments:** envpool is replaced by `atari_env.py`, which reimplements envpool's
    Atari preprocessing on ale-py's `ALEInterface` (same steps, same order). The emulator
@@ -282,8 +301,8 @@ settings). With `--env-preset cleanrl` the remaining differences are:
    once for the whole batch (same statistics, same values).
 6. **Numerics:** `RunningMeanStd` is our own copy of gym's (same float64 algorithm). On
    Apple MPS the RND input normalization runs in float32, because MPS has no float64.
-7. New flags with unchanged defaults: `--adam-eps`, `--int-reward-norm`, `--device`, env
-   overrides, checkpoint flags. `--cuda` and `--capture-video` are kept for compatibility
+7. New flags with unchanged defaults: `--adam-eps`, `--device`, env overrides,
+   checkpoint flags. `--cuda` and `--capture-video` are kept for compatibility
    (`--capture-video` is unused, as in the original).
 8. **Resume:** see "Checkpoints". After a resume the games restart, with seeds derived from
    the iteration.
@@ -291,8 +310,8 @@ settings). With `--env-preset cleanrl` the remaining differences are:
    the first rollout starts from the observation returned by `reset()`, not from the
    warm-up's last observation.
 
-Not changed: networks, initialization, losses, optimizer, PPO/RND update, GAE, reward and
-observation normalization, all hyperparameters.
+Not changed (apart from the two defaults above): networks, initialization, losses, optimizer,
+PPO/RND update, GAE, observation normalization, all hyperparameters.
 
 ### Known difference to the original RND code (documented only)
 
@@ -324,7 +343,8 @@ uv run pytest
 The tests check every setting that differs between the presets (episode end, step cap, noop
 start, fire reset, frame-stack padding), the pixel processing, clipped vs. unclipped rewards,
 room tracking and the same-step autoreset of the vector environment (also with
-multiprocessing).
+multiprocessing). They also check both intrinsic-reward normalization modes against values
+computed by hand, and `RunningMeanStd`.
 
 ---
 
