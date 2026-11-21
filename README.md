@@ -110,25 +110,30 @@ or step cap), in both presets.
 
 ### Training-loop settings (CleanRL vs. original RND code)
 
-CleanRL's values are the defaults. To get the original code's behaviour, use the flag in the
-last column.
+CleanRL's values are the defaults, except for the learning-rate schedule: the port keeps the
+learning rate constant, as the original code does (see section 4). The last column switches
+away from the port's default.
 
-| Setting | CleanRL (default) | Original RND code | Flag |
-|---|---|---|---|
-| Learning-rate schedule | linear decay to 0 | constant | `--no-anneal-lr` |
-| Gradient clipping | max norm 0.5 | none¹ | `--max-grad-norm 0` |
-| Advantage normalization | per minibatch | none | `--no-norm-adv` |
-| Extrinsic value loss | clipped | unclipped | `--no-clip-vloss` |
-| Value-loss weight | 0.5 · 0.5 · MSE | 0.5 · MSE | `--vf-coef 1.0` |
-| Adam epsilon | 1e-5 | 1e-8 (TensorFlow default) | `--adam-eps 1e-8` |
+| Setting | CleanRL | Original RND code | Port default | Flag |
+|---|---|---|---|---|
+| Learning-rate schedule | linear decay to 0 | constant | **constant**² | `--anneal-lr` (CleanRL) |
+| Gradient clipping | max norm 0.5 | none¹ | CleanRL | `--max-grad-norm 0` |
+| Advantage normalization | per minibatch | none | CleanRL | `--no-norm-adv` |
+| Extrinsic value loss | clipped | unclipped | CleanRL | `--no-clip-vloss` |
+| Value-loss weight | 0.5 · 0.5 · MSE | 0.5 · MSE | CleanRL | `--vf-coef 1.0` |
+| Adam epsilon | 1e-5 | 1e-8 (TensorFlow default) | CleanRL | `--adam-eps 1e-8` |
 
 ¹ The original code computes a clipped gradient but then applies the unclipped one, and
 `run_atari.py` sets `max_grad_norm=0` anyway.
 
+² CleanRL's decay runs from the start to `--total-timesteps`. In a shortened run it reaches
+zero at the end of that run, so learning is cut off early and the results depend on the planned
+run length.
+
 All original-code settings together:
 
 ```bash
-uv run python ppo_rnd.py --no-anneal-lr --max-grad-norm 0 --no-norm-adv --no-clip-vloss \
+uv run python ppo_rnd.py --max-grad-norm 0 --no-norm-adv --no-clip-vloss \
     --vf-coef 1.0 --adam-eps 1e-8
 ```
 
@@ -241,16 +246,16 @@ done
 ```
 
 **Port (any OS, repository root), identical settings and seeds.** Use the `cleanrl` environment
-preset **and** CleanRL's intrinsic-reward normalization:
+preset, CleanRL's intrinsic-reward normalization **and** CleanRL's learning-rate decay:
 
 ```bash
 for seed in 1 2 3; do
-  uv run python ppo_rnd.py --env-preset cleanrl --int-reward-norm cleanrl --env-id MontezumaRevenge-v5 \
-      --seed $seed --num-envs 8 --total-timesteps 50000 --exp-name port
+  uv run python ppo_rnd.py --env-preset cleanrl --int-reward-norm cleanrl --anneal-lr \
+      --env-id MontezumaRevenge-v5 --seed $seed --num-envs 8 --total-timesteps 50000 --exp-name port
 done
 ```
 
-(PowerShell: `foreach ($seed in 1,2,3) { uv run python ppo_rnd.py --env-preset cleanrl --int-reward-norm cleanrl --env-id MontezumaRevenge-v5 --seed $seed --num-envs 8 --total-timesteps 50000 --exp-name port }`)
+(PowerShell: `foreach ($seed in 1,2,3) { uv run python ppo_rnd.py --env-preset cleanrl --int-reward-norm cleanrl --anneal-lr --env-id MontezumaRevenge-v5 --seed $seed --num-envs 8 --total-timesteps 50000 --exp-name port }`)
 
 **Compare (repository root):**
 
@@ -275,13 +280,17 @@ Expected differences in the logged curves, caused by envpool and not by the algo
 
 ## 4. Differences between the port and the reference script
 
-There are two intended deviations, both defaults that follow the paper:
+There are three intended deviations, all defaults that follow the paper / original code:
 
 - the environment preset (`paper` instead of envpool's settings)
 - the intrinsic-reward normalization (`paper` instead of CleanRL's filter over the env axis,
   see above)
+- a constant learning rate (`anneal_lr` defaults to False instead of True). CleanRL's linear
+  decay is stretched over `--total-timesteps`, so in shortened runs it cuts learning off early
+  and makes results depend on the planned run length. The original RND code uses a constant
+  rate. `--anneal-lr` restores CleanRL's decay.
 
-With `--env-preset cleanrl --int-reward-norm cleanrl`, the remaining differences are:
+With `--env-preset cleanrl --int-reward-norm cleanrl --anneal-lr`, the remaining differences are:
 
 1. **Environments:** envpool is replaced by `atari_env.py`, which reimplements envpool's
    Atari preprocessing on ale-py's `ALEInterface` (same steps, same order). The emulator
@@ -306,14 +315,15 @@ With `--env-preset cleanrl --int-reward-norm cleanrl`, the remaining differences
    Apple MPS the RND input normalization runs in float32, because MPS has no float64.
 7. New flags with unchanged defaults: `--adam-eps`, `--device`, env overrides,
    checkpoint flags. `--cuda` and `--capture-video` are kept for compatibility
-   (`--capture-video` is unused, as in the original).
+   (`--capture-video` is unused, as in the original). The help texts of `--int-coef` and
+   `--ext-coef` were swapped in the original and are fixed (the values are unchanged).
 8. **Resume:** see "Checkpoints". After a resume the games restart, with seeds derived from
    the iteration.
 9. Kept as in the original: after the random-agent warm-up for the observation statistics,
    the first rollout starts from the observation returned by `reset()`, not from the
    warm-up's last observation.
 
-Not changed (apart from the two defaults above): networks, initialization, losses, optimizer,
+Not changed (apart from the three defaults above): networks, initialization, losses, optimizer,
 PPO/RND update, GAE, observation normalization, all hyperparameters.
 
 ### Known difference to the original RND code (documented only)

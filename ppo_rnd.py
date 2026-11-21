@@ -54,8 +54,8 @@ class Args:
     """the number of parallel game environments"""
     num_steps: int = 128
     """the number of steps to run in each environment per policy rollout"""
-    anneal_lr: bool = True
-    """Toggle learning rate annealing for policy and value networks"""
+    anneal_lr: bool = False
+    """PORT: Toggle learning rate annealing for policy and value networks (original default: True). Off by default: the linear decay is stretched over total_timesteps, so in shortened runs it cuts learning off early and makes results depend on the planned run length. The OpenAI RND code uses a constant rate. Use --anneal-lr to match the reference script."""
     gamma: float = 0.999
     """the discount factor gamma"""
     gae_lambda: float = 0.95
@@ -85,9 +85,9 @@ class Args:
     update_proportion: float = 0.25
     """proportion of exp used for predictor update"""
     int_coef: float = 1.0
-    """coefficient of extrinsic reward"""
+    """coefficient of intrinsic reward (PORT: help text fixed, swapped with ext_coef in the original)"""
     ext_coef: float = 2.0
-    """coefficient of intrinsic reward"""
+    """coefficient of extrinsic reward (PORT: help text fixed, swapped with int_coef in the original)"""
     int_gamma: float = 0.99
     """Intrinsic reward discount rate"""
     num_iterations_obs_norm_init: int = 50
