@@ -1,1 +1,340 @@
 # RL-RND-project
+
+University project on *Exploration by Random Network Distillation* (Burda et al., 2019,
+[arXiv:1810.12894](https://arxiv.org/abs/1810.12894)). This repository contains a port of
+CleanRL's PPO+RND script to current libraries (`gymnasium` + `ale-py`, PyTorch). It runs
+natively on Windows, macOS and Linux.
+
+| File | What it is |
+|---|---|
+| `ppo_rnd.py` | the training script (PPO + RND). Every change to the original is marked `PORT:` |
+| `atari_env.py` | the Atari environments (preprocessing, `paper` / `cleanrl` presets, room tracking) |
+| `compare_runs.py` | plots learning curves of two groups of runs (e.g. reference vs. port) |
+| `tests/` | tests for the environments (`uv run pytest`) |
+| `reference/` | the **unmodified** CleanRL script `ppo_rnd_envpool.py` with its own environment (Linux/WSL only) |
+
+---
+
+## 1. Setup
+
+We use [uv](https://docs.astral.sh/uv/) to manage Python and all packages. uv reads
+`pyproject.toml` (what we need) and `uv.lock` (the exact versions), creates a virtual
+environment in `.venv/` and even downloads the right Python version (3.12) for you. You don't
+need to install Python yourself.
+
+**1. Install uv** (once per machine):
+
+- Windows (PowerShell): `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`
+- macOS / Linux: `curl -LsSf https://astral.sh/uv/install.sh | sh`
+
+Open a new terminal afterwards so that `uv` is found.
+
+**2. Install the project** (in the repository folder):
+
+```bash
+uv sync
+```
+
+The first time this downloads PyTorch (about 2.5 GB with CUDA on Windows/Linux). Later runs are fast.
+
+**3. Check the GPU:**
+
+```bash
+uv run python -c "import torch; print('CUDA:', torch.cuda.is_available(), '| MPS:', torch.backends.mps.is_available())"
+```
+
+`uv run <command>` runs a command inside the project's environment, so you never need to
+"activate" anything. If uv warns that `VIRTUAL_ENV=... does not match the project environment`,
+you can ignore it (some other environment is active in your shell; uv uses `.venv` anyway).
+
+### Which PyTorch build you get
+
+| Platform | Build | Notes |
+|---|---|---|
+| Windows x86_64, Linux x86_64 | CUDA 12.6 (`cu126` index) | Also runs on machines **without** an NVIDIA GPU (falls back to CPU). Needs an NVIDIA driver ≥ 528 (Windows) / ≥ 525 (Linux) for GPU use. |
+| macOS on Apple Silicon (M1-M4) | standard PyPI build | Uses the Apple GPU via MPS. |
+| macOS on Intel | not supported | Current PyTorch has no Intel-Mac builds. |
+
+**GPUs the `cu126` build does not support:** the build contains code for compute capability
+5.0 to 9.0 (Maxwell, Pascal, Volta, Turing, Ampere, Ada, Hopper). It does **not** support
+Blackwell GPUs (GeForce RTX 50xx, B100/B200) or GPUs older than Maxwell (Kepler).
+Find your GPU's compute capability on <https://developer.nvidia.com/cuda-gpus>.
+
+**Switching the CUDA version** (e.g. for an RTX 50xx): in `pyproject.toml`, change the index
+URL from `.../whl/cu126` to `.../whl/cu130` (the name `pytorch-cu126` can stay or be renamed
+in both places), then run `uv lock` and `uv sync`. `cu130` supports Turing and newer
+(compute capability ≥ 7.5, including Blackwell) and needs an NVIDIA driver ≥ 580. Check your
+driver version with `nvidia-smi`. The pinned PyTorch version (2.14.1) must exist on the index
+you choose; see <https://download.pytorch.org/whl/torch/>. Please don't commit such a change
+unless the whole team switches.
+
+---
+
+## 2. Running
+
+```bash
+uv run python ppo_rnd.py --help                        # all options with explanations
+uv run python ppo_rnd.py --env-id MontezumaRevenge-v5   # full run with the paper settings (very long!)
+```
+
+All of CleanRL's options exist with CleanRL's defaults (`--num-envs 128`, `--num-steps 128`,
+`--total-timesteps 2000000000`, ...). Results go to `runs/<run_name>/` (TensorBoard) and
+checkpoints to `checkpoints/<run_name>/`.
+
+A short smoke test (8 environments, ~50k steps, a few minutes on a laptop GPU):
+
+```bash
+uv run python ppo_rnd.py --num-envs 8 --total-timesteps 50000 --exp-name smoke
+```
+
+### Environment presets (`--env-preset`)
+
+| Setting | `paper` (default) | `cleanrl` | Override flag |
+|---|---|---|---|
+| Episode ends | at game over only | also at every life loss (the game continues) | `--episodic-life True\|False` |
+| Step cap per episode (agent steps) | 4500 (= 18,000 frames) | 108,000 (envpool 0.6.6) | `--max-episode-steps N` |
+| Noop actions at reset | none | 1-30 random (incl. the FIRE press) | `--noop-max N` |
+| Press FIRE at reset | no | yes (if the game has FIRE) | `--fire-reset True\|False` |
+| Frame stack after a game reset | zero-padded | first frame repeated | `--stack-padding zeros\|first_frame` |
+
+`paper` follows the original RND code
+([openai/random-network-distillation](https://github.com/openai/random-network-distillation):
+`atari_wrappers.py`, `run_atari.py`, `vec_env.py`). `cleanrl` reproduces exactly what the
+reference script gets from envpool and is meant for verification against it.
+
+Shared by both presets: frame skip 4 with max-pooling over the last two frames, grayscale,
+84x84 resize (`INTER_AREA`), stack of 4 frames, sticky actions with probability 0.25,
+minimal action set, rewards clipped to their sign for training.
+
+Logged episode returns are always **unclipped, full-game scores** (from game start to game over
+or step cap), in both presets.
+
+### Training-loop settings (CleanRL vs. original RND code)
+
+CleanRL's values are the defaults. To get the original code's behaviour, use the flag in the
+last column.
+
+| Setting | CleanRL (default) | Original RND code | Flag |
+|---|---|---|---|
+| Learning-rate schedule | linear decay to 0 | constant | `--no-anneal-lr` |
+| Gradient clipping | max norm 0.5 | none¹ | `--max-grad-norm 0` |
+| Advantage normalization | per minibatch | none | `--no-norm-adv` |
+| Extrinsic value loss | clipped | unclipped | `--no-clip-vloss` |
+| Value-loss weight | 0.5 · 0.5 · MSE | 0.5 · MSE | `--vf-coef 1.0` |
+| Adam epsilon | 1e-5 | 1e-8 (TensorFlow default) | `--adam-eps 1e-8` |
+| Intrinsic-reward normalization | forward filter over the **env** axis² | forward filter over **time** | `--int-reward-norm paper` |
+
+¹ The original code computes a clipped gradient but then applies the unclipped one, and
+`run_atari.py` sets `max_grad_norm=0` anyway.
+² In CleanRL, `curiosity_rewards` has shape `(num_steps, num_envs)` and the script iterates
+over its transpose, so `RewardForwardFilter` discounts across environments instead of over
+time, and the statistics are counted per environment. In the original code the buffer is
+`(nenvs, nsteps)`, so the same loop runs over time.
+
+All original-code settings together:
+
+```bash
+uv run python ppo_rnd.py --no-anneal-lr --max-grad-norm 0 --no-norm-adv --no-clip-vloss \
+    --vf-coef 1.0 --adam-eps 1e-8 --int-reward-norm paper
+```
+
+Further differences between CleanRL and the original code. These are documented only and
+**not** switchable:
+
+- **Minibatches:** CleanRL shuffles all transitions. The original splits by environment
+  (whole trajectories) without shuffling.
+- **Discount factors and scale:** CleanRL uses γ_ext = 0.999 and γ_int = 0.99. The original
+  code defaults to 0.99 for both, while the paper reports 0.999 for extrinsic rewards. CleanRL
+  also uses a predictor-update proportion of 0.25 and 128 envs; the code defaults are 1.0 and 32.
+- **Policy network:** CleanRL's third conv layer has kernel size 3, the original's has 4. The
+  original actor has a residual extra layer like the critic.
+- **RND predictor training:** CleanRL trains the predictor on the rollout observations
+  `obs[t]`. The original trains it on the next observations.
+- **Intrinsic reward scale:** CleanRL uses the sum of squared errors / 2, the original the mean.
+  The scale is removed by the reward normalization.
+- **Recurrent policy:** the paper's headline results use a recurrent (GRU) policy. We use the
+  CNN policy only (known, accepted deviation).
+
+### Settings for small hardware
+
+| Flag | Effect |
+|---|---|
+| `--num-envs 8` (or 16, 32) | fewer parallel games: less CPU, RAM and GPU memory |
+| `--num-steps 128` | rollout length; keep it unless memory is really short |
+| `--total-timesteps 1000000` | shorter run |
+| `--device cpu` / `cuda` / `mps` | force a device (default `auto`: CUDA > MPS > CPU) |
+| `--vector-mode sync` | run all games in the main process (slower, easier to debug, less RAM) |
+
+GPU memory: the rollout stores `num_envs × num_steps` observations of 28 KB each (uint8), e.g.
+128 × 128 → 0.46 GB, 32 × 128 → 0.12 GB. The networks are small. Note that `--num-envs` and
+`--num-steps` change the batch size, which is a hyperparameter: results with fewer envs are
+not directly comparable to the paper.
+
+### Checkpoints and resuming
+
+A checkpoint is saved every 50 iterations (`--checkpoint-every N`, 0 = only at the end) to
+`checkpoints/<run_name>/latest.pt`. It contains the policy, the RND predictor **and** the
+fixed RND target network, the optimizer, the observation/reward normalization statistics, the
+step counters and the random-number generator states.
+
+```bash
+uv run python ppo_rnd.py --resume checkpoints/<run_name>              # continue a run
+uv run python ppo_rnd.py --stop-after-iterations 500 ...              # save and stop (cluster time limits)
+```
+
+When resuming, all settings come from the checkpoint. Only `--device`, `--vector-mode` and the
+checkpoint options can change. TensorBoard logging continues in the same `runs/<run_name>/`
+directory, and with `--track` in the same W&B run. The emulator state is not saved: after a
+resume all games start from the beginning.
+
+Only load checkpoints you created yourself (`torch.load` with `weights_only=False`).
+
+### Logging
+
+```bash
+uv run tensorboard --logdir runs        # then open http://localhost:6006
+```
+
+Weights & Biases: run `uv run wandb login` once, then add `--track`
+(`--wandb-project-name`, `--wandb-entity`).
+
+Logged scalars are CleanRL's, plus `charts/episode_rooms` (rooms visited in an episode) and
+`charts/total_rooms` (rooms visited so far) for Montezuma's Revenge and Pitfall. The room
+number is read from game RAM, as in the original code (address 3 for Montezuma, 1 for Pitfall).
+
+---
+
+## 3. Verification against the CleanRL reference
+
+The reference script needs envpool, which only exists for Linux. On Windows use WSL2 (Ubuntu).
+`reference/pyproject.toml` pins CleanRL's own versions (envpool 0.6.6, gym 0.23.1,
+torch 2.4.1, Python 3.10).
+
+**Reference (Linux or WSL2 terminal, in the repository's `reference/` folder):**
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh     # once, if uv is not installed
+cd reference
+# keep the Linux environment out of the Windows folder (faster, no clash with Windows):
+export UV_PROJECT_ENVIRONMENT=$HOME/.venvs/cleanrl-reference
+uv sync
+for seed in 1 2 3; do
+  uv run python ppo_rnd_envpool.py --env-id MontezumaRevenge-v5 --seed $seed \
+      --num-envs 8 --total-timesteps 50000 --exp-name ref
+done
+```
+
+**Port (any OS, repository root), identical settings and seeds, `cleanrl` preset:**
+
+```bash
+for seed in 1 2 3; do
+  uv run python ppo_rnd.py --env-preset cleanrl --env-id MontezumaRevenge-v5 --seed $seed \
+      --num-envs 8 --total-timesteps 50000 --exp-name port
+done
+```
+
+(PowerShell: `foreach ($seed in 1,2,3) { uv run python ppo_rnd.py --env-preset cleanrl --seed $seed --num-envs 8 --total-timesteps 50000 --exp-name port }`)
+
+**Compare (repository root):**
+
+```bash
+uv run python compare_runs.py --a "reference/runs/*__ref__*" --b "runs/*__port__*" \
+    --labels reference port --out compare.png
+```
+
+The two codes cannot produce identical numbers. The emulator versions and random-number
+streams differ, so compare the curves over several seeds. The commands above are smoke tests.
+For a meaningful comparison, use the full settings (`--num-envs 128`) on the cluster with
+several seeds. Montezuma's Revenge needs many millions of steps before any score appears, so
+also compare a game with faster feedback (e.g. `--env-id Breakout-v5`, about 10M steps).
+
+Expected differences in the logged curves, caused by envpool and not by the algorithm:
+
+- `episodic_length`: the reference counts one extra "reset" step per episode (and per lost life).
+- The reference logs only episodes that end in game over. The port also logs episodes that
+  hit the step cap.
+
+---
+
+## 4. Differences between the port and the reference script
+
+The intended deviation is the default environment preset (`paper` instead of envpool's
+settings). With `--env-preset cleanrl` the remaining differences are:
+
+1. **Environments:** envpool is replaced by `atari_env.py`, which reimplements envpool's
+   Atari preprocessing on ale-py's `ALEInterface` (same steps, same order). The emulator
+   version (ale-py 0.12.1) and the random-number streams differ from envpool 0.6.6, so runs
+   are not bit-identical.
+2. **Episode boundaries:** envpool resets an environment on the step *after* an episode ends.
+   That step ignores the action, returns reward 0 and moves from the last frame of the old
+   episode to the first frame of the new one (envpool issue #194). We use gymnasium's
+   **same-step autoreset**: the step that ends an episode already returns the new episode's
+   first observation. This keeps CleanRL's `dones[t+1]` bookkeeping exactly right, and no
+   transition crosses an episode boundary.
+3. **Intrinsic reward at an episode end** is computed from the real last observation
+   (`final_obs`), as the reference effectively does. *Deviation from the original RND code*,
+   which used the first observation of the new episode there.
+4. **Logging:** returns are unclipped full-game scores logged at game over *or* step cap. The
+   reference logs only at game over, and its return counter is not reset at the step cap.
+   Lengths count agent steps only. Room scalars were added.
+5. **Memory:** rollout observations are stored as uint8 and converted to float when fed to
+   the networks (same values). The RND input normalization runs per minibatch instead of
+   once for the whole batch (same statistics, same values).
+6. **Numerics:** `RunningMeanStd` is our own copy of gym's (same float64 algorithm). On
+   Apple MPS the RND input normalization runs in float32, because MPS has no float64.
+7. New flags with unchanged defaults: `--adam-eps`, `--int-reward-norm`, `--device`, env
+   overrides, checkpoint flags. `--cuda` and `--capture-video` are kept for compatibility
+   (`--capture-video` is unused, as in the original).
+8. **Resume:** see "Checkpoints". After a resume the games restart, with seeds derived from
+   the iteration.
+9. Kept as in the original: after the random-agent warm-up for the observation statistics,
+   the first rollout starts from the observation returned by `reset()`, not from the
+   warm-up's last observation.
+
+Not changed: networks, initialization, losses, optimizer, PPO/RND update, GAE, reward and
+observation normalization, all hyperparameters.
+
+### Known difference to the original RND code (documented only)
+
+The original max-pools two RGB frames and then converts them to grayscale with OpenCV. envpool
+and our port first convert each frame to grayscale with the ALE palette and then max-pool.
+This can change individual pixel values slightly.
+
+### Why not ale-py's built-in vector environment?
+
+We evaluated `ale_py.AtariVectorEnv` (ale-py 0.12.1) and decided against it:
+
+- It does not support envpool's life-loss episodes. Its autoreset always restarts the whole
+  game, so `episodic_life=True` turns every life loss into a new game. `life_loss_info=True`
+  only sets the flag and skips the noop/fire reset.
+- Its reset order differs: FIRE comes before the noops.
+- It was only 10-30% faster than gymnasium's `AsyncVectorEnv` in a random-action benchmark
+  on Windows. Our wrapper reaches the same speed as ale-py's vector env.
+
+It does support same-step autoreset and the `paper` episode definition.
+
+---
+
+## 5. Tests
+
+```bash
+uv run pytest
+```
+
+The tests check every setting that differs between the presets (episode end, step cap, noop
+start, fire reset, frame-stack padding), the pixel processing, clipped vs. unclipped rewards,
+room tracking and the same-step autoreset of the vector environment (also with
+multiprocessing).
+
+---
+
+## Credits
+
+- **CleanRL** ([vwxyzjn/cleanrl](https://github.com/vwxyzjn/cleanrl)), MIT license:
+  `ppo_rnd.py` is a port of `ppo_rnd_envpool.py`; see `reference/LICENSE-cleanrl.txt`.
+- **Burda, Edwards, Storkey, Klimov (2019)**, *Exploration by Random Network Distillation*,
+  ICLR. The original code ([openai/random-network-distillation](https://github.com/openai/random-network-distillation))
+  was used only as a reference for its settings; no code was copied from it.
+- **envpool** ([sail-sg/envpool](https://github.com/sail-sg/envpool)), Apache-2.0: `atari_env.py`
+  reimplements the behaviour of `envpool/atari/atari_env.h`.
+- **Arcade Learning Environment / ale-py** and **Gymnasium** (Farama Foundation).
