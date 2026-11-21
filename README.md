@@ -19,8 +19,7 @@ natively on Windows, macOS and Linux.
 
 We use [uv](https://docs.astral.sh/uv/) to manage Python and all packages. uv reads
 `pyproject.toml` (what we need) and `uv.lock` (the exact versions), creates a virtual
-environment in `.venv/` and even downloads the right Python version (3.12) for you. You don't
-need to install Python yourself.
+environment in `.venv/` and downloads the right Python version (3.12).
 
 **1. Install uv** (once per machine):
 
