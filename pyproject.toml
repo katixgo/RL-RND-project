@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["pytest==9.2.0"]
+dev = ["matplotlib==3.11.2", "pytest==9.2.0"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
