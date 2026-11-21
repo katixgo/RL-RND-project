@@ -1,0 +1,11 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+.venv/
+reference/.venv/
+
+# Experiment outputs
+runs/
+checkpoints/
+wandb/
+videos/
