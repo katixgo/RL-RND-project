@@ -64,22 +64,22 @@ class Args:
     """the number of mini-batches"""
     update_epochs: int = 4
     """the K epochs to update the policy"""
-    norm_adv: bool = True
-    """Toggles advantages normalization"""
+    norm_adv: bool = False
+    """PORT: Toggles advantages normalization (original default: True; OpenAI RND code: none). Use --norm-adv to match the reference script."""
     clip_coef: float = 0.1
     """the surrogate clipping coefficient"""
-    clip_vloss: bool = True
-    """Toggles whether or not to use a clipped loss for the value function, as per the paper."""
+    clip_vloss: bool = False
+    """PORT: Toggles whether or not to use a clipped loss for the value function, as per the paper (original default: True; OpenAI RND code: unclipped). Use --clip-vloss to match the reference script."""
     ent_coef: float = 0.001
     """coefficient of the entropy"""
-    vf_coef: float = 0.5
-    """coefficient of the value function"""
-    max_grad_norm: float = 0.5
-    """the maximum norm for the gradient clipping"""
+    vf_coef: float = 1.0
+    """PORT: coefficient of the value function, applied to 0.5 * MSE per value head (original default: 0.5; OpenAI RND code: 1.0). Use --vf-coef 0.5 to match the reference script."""
+    max_grad_norm: float = 0.0
+    """PORT: the maximum norm for the gradient clipping, 0 = no clipping (original default: 0.5; OpenAI RND code: no clipping). Use --max-grad-norm 0.5 to match the reference script."""
     target_kl: Optional[float] = None
     """the target KL divergence threshold"""
-    adam_eps: float = 1e-5
-    """PORT: epsilon of the Adam optimizer (original: hard-coded 1e-5; OpenAI RND code: 1e-8)"""
+    adam_eps: float = 1e-8
+    """PORT: epsilon of the Adam optimizer (original: hard-coded 1e-5; OpenAI RND code: TensorFlow's default 1e-8). Use --adam-eps 1e-5 to match the reference script."""
 
     # RND arguments
     update_proportion: float = 0.25
@@ -492,7 +492,7 @@ if __name__ == "__main__":
     optimizer = optim.Adam(
         combined_parameters,
         lr=args.learning_rate,
-        eps=args.adam_eps,  # PORT: was hard-coded 1e-5 (still the default)
+        eps=args.adam_eps,  # PORT: was hard-coded 1e-5 (default now 1e-8, as the OpenAI code)
     )
 
     reward_rms = RunningMeanStd()
