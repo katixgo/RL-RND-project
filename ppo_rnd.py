@@ -13,7 +13,6 @@ import gymnasium as gym
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 import torch.optim as optim
 import tyro
 from torch.distributions.categorical import Categorical
@@ -26,9 +25,11 @@ from rnd import (
     RewardForwardFilter,
     RNDModel,
     RunningMeanStd,
+    intrinsic_reward,
     last_frames_for_rnd,
     layer_init,
     load_rms_state,
+    predictor_loss,
     rms_state,
     update_int_reward_rms,
 )
@@ -437,9 +438,7 @@ if __name__ == "__main__":
             next_obs, next_done = torch.from_numpy(next_obs_np).to(device), torch.Tensor(done).to(device)
             with torch.no_grad():  # PORT: no_grad (the original kept only `.data` of the result)
                 rnd_next_obs = normalize_obs(torch.from_numpy(last_frames_for_rnd(next_obs_np, infos)).to(device))
-                target_next_feature = rnd_model.target(rnd_next_obs)
-                predict_next_feature = rnd_model.predictor(rnd_next_obs)
-                curiosity_rewards[step] = ((target_next_feature - predict_next_feature).pow(2).sum(1) / 2).data
+                curiosity_rewards[step] = intrinsic_reward(rnd_model, rnd_next_obs)  # PORT: moved to rnd.py
             # PORT: log when a full game ends (game over or step cap); the original logged at
             # game over only (`done and lives == 0`). Returns are unclipped full-game scores.
             for idx, ep in finished_games(infos):
@@ -526,16 +525,8 @@ if __name__ == "__main__":
                 end = start + args.minibatch_size
                 mb_inds = b_inds[start:end]
 
-                predict_next_state_feature, target_next_state_feature = rnd_model(normalize_obs(b_obs[mb_inds, 3]))
-                forward_loss = F.mse_loss(
-                    predict_next_state_feature, target_next_state_feature.detach(), reduction="none"
-                ).mean(-1)
-
-                mask = torch.rand(len(forward_loss), device=device)
-                mask = (mask < args.update_proportion).float()  # PORT: was .type(torch.FloatTensor).to(device)
-                forward_loss = (forward_loss * mask).sum() / torch.max(
-                    mask.sum(), torch.tensor([1], device=device, dtype=torch.float32)
-                )
+                # PORT: moved to rnd.py (same operations)
+                forward_loss = predictor_loss(rnd_model, normalize_obs(b_obs[mb_inds, 3]), args.update_proportion)
                 _, newlogprob, entropy, new_ext_values, new_int_values = agent.get_action_and_value(
                     b_obs[mb_inds], b_actions.long()[mb_inds]
                 )

@@ -5,13 +5,23 @@ RND networks, the observation normalization for the RND input, the intrinsic-rew
 normalization and their statistics.
 
 Moved out of ppo_rnd.py, the port of CleanRL's ppo_rnd_envpool.py (MIT license, see
-reference/LICENSE-cleanrl.txt); the code is unchanged. Every change to the CleanRL original is
-marked with "PORT:" and listed in README.md.
+reference/LICENSE-cleanrl.txt). The code is unchanged; `intrinsic_reward` and `predictor_loss`
+were inline in the training loop. Every change to the CleanRL original is marked with "PORT:"
+and listed in README.md.
+
+Use by an algorithm (see ppo_rnd.py):
+    normalize_obs = ObsNormalizer(obs_rms, device)          # obs_rms: RunningMeanStd(shape=(1, 1, 84, 84))
+    r_int = intrinsic_reward(rnd_model, normalize_obs(newest_frames_uint8))
+    update_int_reward_rms(r_int_rollout, reward_filter, reward_rms, "paper")
+    r_int_rollout / np.sqrt(reward_rms.var)                 # normalized intrinsic reward
+    loss = algorithm_loss + predictor_loss(rnd_model, normalize_obs(frames), update_proportion)
+    obs_rms.update(frames); normalize_obs.refresh()
 """
 
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 def layer_init(layer, std=np.sqrt(2), bias_const=0.0):
@@ -121,6 +131,43 @@ class RNDModel(nn.Module):
         predict_feature = self.predictor(next_obs)
 
         return predict_feature, target_feature
+
+
+@torch.no_grad()
+def intrinsic_reward(rnd_model: RNDModel, rnd_obs: torch.Tensor) -> torch.Tensor:
+    """PORT: moved from the training loop of the original (same operations).
+
+    Intrinsic reward per sample: squared prediction error of the predictor against the fixed
+    target network, summed over the features and halved (the OpenAI code uses the mean; the
+    scale is removed by the reward normalization).
+    rnd_obs: normalized observations from ObsNormalizer, (N, 1, 84, 84) -> (N,)
+    """
+    target_next_feature = rnd_model.target(rnd_obs)
+    predict_next_feature = rnd_model.predictor(rnd_obs)
+    return ((target_next_feature - predict_next_feature).pow(2).sum(1) / 2).data
+
+
+def predictor_loss(rnd_model: RNDModel, rnd_obs: torch.Tensor, update_proportion: float) -> torch.Tensor:
+    """PORT: moved from the training loop of the original (same operations).
+
+    Training loss of the RND predictor: mean squared error against the fixed target over the
+    features, for a random share `update_proportion` of the samples (mask per sample), averaged
+    over the kept samples (at least 1). Draws one random number per sample from torch's
+    generator on rnd_obs's device.
+    rnd_obs: normalized observations from ObsNormalizer, (N, 1, 84, 84) -> shape (1,)
+    """
+    device = rnd_obs.device
+    predict_next_state_feature, target_next_state_feature = rnd_model(rnd_obs)
+    forward_loss = F.mse_loss(
+        predict_next_state_feature, target_next_state_feature.detach(), reduction="none"
+    ).mean(-1)
+
+    mask = torch.rand(len(forward_loss), device=device)
+    mask = (mask < update_proportion).float()  # PORT: was .type(torch.FloatTensor).to(device)
+    forward_loss = (forward_loss * mask).sum() / torch.max(
+        mask.sum(), torch.tensor([1], device=device, dtype=torch.float32)
+    )
+    return forward_loss
 
 
 class RewardForwardFilter:
