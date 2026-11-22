@@ -2,6 +2,7 @@
 # gymnasium + ale-py. The original is in reference/ppo_rnd_envpool.py; docs and results of the
 # original: https://docs.cleanrl.dev/rl-algorithms/ppo-rnd/#ppo_rnd_envpoolpy
 # Every change to the original is marked with "PORT:" and listed in README.md.
+# PORT: the RND parts of the original are in rnd.py (unchanged), so that other algorithms can use them.
 import os
 import random
 import time

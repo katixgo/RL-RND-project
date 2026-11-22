@@ -8,9 +8,10 @@ natively on Windows, macOS and Linux.
 | File | What it is |
 |---|---|
 | `ppo_rnd.py` | the training script (PPO + RND). Every change to the original is marked `PORT:` |
+| `rnd.py` | the RND parts, independent of PPO (networks, observation and intrinsic-reward normalization, intrinsic reward, predictor loss), so that other algorithms (e.g. DQN) can use them |
 | `atari_env.py` | the Atari environments (preprocessing, `paper` / `cleanrl` presets, room tracking) |
 | `compare_runs.py` | plots learning curves of two groups of runs (e.g. reference vs. port) |
-| `tests/` | tests for the environments (`uv run pytest`) |
+| `tests/` | tests for the environments and the RND parts (`uv run pytest`) |
 | `reference/` | the **unmodified** CleanRL script `ppo_rnd_envpool.py` with its own environment (Linux/WSL only) |
 
 ---
@@ -343,6 +344,12 @@ With `--env-preset cleanrl --int-reward-norm cleanrl --anneal-lr --max-grad-norm
 9. Kept as in the original: after the random-agent warm-up for the observation statistics,
    the first rollout starts from the observation returned by `reset()`, not from the
    warm-up's last observation.
+10. **Code layout:** the RND parts (`RNDModel`, `ObsNormalizer`, `RunningMeanStd`,
+    `RewardForwardFilter`, `update_int_reward_rms`, `layer_init` and helpers) are in `rnd.py`,
+    unchanged. The intrinsic-reward computation and the predictor loss were inline in the
+    training loop; they are the functions `intrinsic_reward` and `predictor_loss` in `rnd.py`,
+    with the same operations. A short run gave bit-identical logged values and checkpoints
+    before and after the move, and old checkpoints still load.
 
 Not changed (apart from the defaults above): networks, initialization, loss terms, optimizer
 type, PPO/RND update, GAE, observation normalization, all other hyperparameters.
@@ -378,14 +385,16 @@ The tests check every setting that differs between the presets (episode end, ste
 start, fire reset, frame-stack padding), the pixel processing, clipped vs. unclipped rewards,
 room tracking and the same-step autoreset of the vector environment (also with
 multiprocessing). They also check both intrinsic-reward normalization modes against values
-computed by hand, and `RunningMeanStd`.
+computed by hand, `RunningMeanStd`, and the RND interface in `rnd.py` (observation
+normalization, intrinsic reward, predictor loss and its random mask, no gradients into the
+target network).
 
 ---
 
 ## Credits
 
 - **CleanRL** ([vwxyzjn/cleanrl](https://github.com/vwxyzjn/cleanrl)), MIT license:
-  `ppo_rnd.py` is a port of `ppo_rnd_envpool.py`; see `reference/LICENSE-cleanrl.txt`.
+  `ppo_rnd.py` and `rnd.py` are a port of `ppo_rnd_envpool.py`; see `reference/LICENSE-cleanrl.txt`.
 - **Burda, Edwards, Storkey, Klimov (2019)**, *Exploration by Random Network Distillation*,
   ICLR. The original code ([openai/random-network-distillation](https://github.com/openai/random-network-distillation))
   was used only as a reference for its settings; no code was copied from it.
