@@ -3,7 +3,8 @@
 import numpy as np
 import pytest
 
-from ppo_rnd import Args, RewardForwardFilter, RunningMeanStd, update_int_reward_rms
+from ppo_rnd import Args
+from rnd import RewardForwardFilter, RunningMeanStd, update_int_reward_rms
 
 # curiosity rewards of one rollout, shape (num_steps=3, num_envs=2)
 REWARDS = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
