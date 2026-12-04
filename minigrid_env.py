@@ -64,4 +64,18 @@ class PixelObs(gym.Wrapper):
 
     def _obs(self) -> np.ndarray:
         return np.stack(self._stack, axis=0)
-    
+
+class GoalReward(gym.Wrapper):
+    """Reward 1 when the agent reaches the goal, 0 otherwise.
+
+    Replaces MiniGrid's step-discounted reward 1 - 0.9 * step_count / max_steps, which would
+    depend on the episode limit. MiniGrid's reward is kept in info["minigrid_reward"].
+    """
+
+    def step(self, action):
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        base = self.env.unwrapped
+        cell = base.grid.get(*base.agent_pos)
+        at_goal = terminated and cell is not None and cell.type == "goal"
+        info["minigrid_reward"] = float(reward)
+        return obs, 1.0 if at_goal else 0.0, terminated, truncated, info
