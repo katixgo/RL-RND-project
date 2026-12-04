@@ -7,6 +7,8 @@ atari_env.make_vector_env and the training loop, Agent and rnd.py stay unchanged
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import asdict, dataclass
+from functools import partial
 
 import cv2
 import gymnasium as gym
@@ -111,3 +113,62 @@ class StickyAction(gym.Wrapper):
         obs, reward, terminated, truncated, info = self.env.step(action)
         info["sticky_repeat"] = repeat
         return obs, reward, terminated, truncated, info
+
+class EpisodeStats(gym.Wrapper):
+    """At the end of an episode, info["episode"] holds its return "r" and length "l" (agent steps).
+
+    Same keys as atari_env.AtariEnv, so ppo_rnd.finished_games reads them unchanged.
+    In MiniGrid every episode end is a full game end (no lives).
+    """
+
+    def reset(self, *, seed=None, options=None):
+        self._return = 0.0
+        self._length = 0
+        return self.env.reset(seed=seed, options=options)
+
+    def step(self, action):
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        self._return += reward
+        self._length += 1
+        if terminated or truncated:
+            info["episode"] = {"r": self._return, "l": self._length}
+        return obs, reward, terminated, truncated, info
+
+@dataclass(frozen=True)
+class MiniGridConfig:
+    """MiniGrid settings. Stage 2 adds the RoomChain settings."""
+
+    sticky_prob: float = 0.25
+    """probability of repeating the previously executed action (--mg-sticky-prob)"""
+    layout_seed: int = 0
+    """seed of MiniGrid's layout generator, the same in every episode and env"""
+
+
+def describe(config: MiniGridConfig) -> str:
+    return ", ".join(f"{k}={v}" for k, v in asdict(config).items())
+
+def make_env(env_id: str, config: MiniGridConfig, seed: int = 0) -> gym.Env:
+    """One MiniGrid env; wrappers from the inside out. `seed` drives only the sticky actions."""
+    env = gym.make(env_id)
+    env = FixedLayout(env, config.layout_seed)
+    env = GoalReward(env)
+    env = StickyAction(env, config.sticky_prob, seed)
+    env = PixelObs(env)
+    env = EpisodeStats(env)
+    return env
+
+
+def make_vector_env(
+    env_id: str, num_envs: int, seed: int, config: MiniGridConfig, vector_mode: str = "async"
+) -> gym.vector.VectorEnv:
+    """Same interface and behaviour as atari_env.make_vector_env: same-step autoreset,
+    sub-env i is seeded with seed + i, "async" = one process per env (spawn), "sync" = in-process.
+    """
+    fns = [partial(make_env, env_id, config, seed + i) for i in range(num_envs)]
+    mode = gym.vector.AutoresetMode.SAME_STEP
+    if vector_mode == "sync":
+        return gym.vector.SyncVectorEnv(fns, autoreset_mode=mode)
+    if vector_mode == "async":
+        return gym.vector.AsyncVectorEnv(fns, autoreset_mode=mode, context="spawn", shared_memory=True)
+    raise ValueError(f"vector_mode must be 'async' or 'sync', got {vector_mode!r}")
+
