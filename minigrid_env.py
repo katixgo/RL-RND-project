@@ -79,3 +79,35 @@ class GoalReward(gym.Wrapper):
         at_goal = terminated and cell is not None and cell.type == "goal"
         info["minigrid_reward"] = float(reward)
         return obs, 1.0 if at_goal else 0.0, terminated, truncated, info
+
+class StickyAction(gym.Wrapper):
+    """With probability `prob`, execute the previously executed action instead of the chosen one.
+
+    No repeat on the first step of an episode. The random generator is private and re-seeded by
+    reset(seed=...), so the training seed drives only this randomness (the layout is fixed by
+    FixedLayout). info["sticky_repeat"] tells whether the step repeated the previous action.
+    Unlike ALE, which applies sticky actions per emulator frame, this acts per agent step.
+    """
+
+    def __init__(self, env: gym.Env, prob: float = 0.25, seed: int = 0):
+        super().__init__(env)
+        if not 0.0 <= prob <= 1.0:
+            raise ValueError(f"sticky probability must be in [0, 1], got {prob}")
+        self.prob = prob
+        self._rng = np.random.default_rng(seed)
+        self._last_action = None
+
+    def reset(self, *, seed=None, options=None):
+        if seed is not None:
+            self._rng = np.random.default_rng(seed)
+        self._last_action = None
+        return self.env.reset(seed=seed, options=options)
+
+    def step(self, action):
+        repeat = self._last_action is not None and self._rng.random() < self.prob
+        if repeat:
+            action = self._last_action
+        self._last_action = action
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        info["sticky_repeat"] = repeat
+        return obs, reward, terminated, truncated, info
