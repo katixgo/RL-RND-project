@@ -19,7 +19,8 @@ import tyro
 from torch.distributions.categorical import Categorical
 from torch.utils.tensorboard import SummaryWriter
 
-from atari_env import describe, make_config, make_vector_env
+import atari_env
+import minigrid_env
 # PORT: the RND parts (and layer_init) live in rnd.py, so that other algorithms can use them too
 from rnd import (
     ObsNormalizer,
@@ -126,6 +127,10 @@ class Args:
     vector_mode: Literal["async", "sync"] = "async"
     """"async": one process per env; "sync": all envs in the main process (for debugging)"""
 
+    # PORT: MiniGrid settings (see minigrid_env.py); used only for MiniGrid-* and RoomChain-v0 env ids
+    mg_sticky_prob: float = 0.25
+    """MiniGrid: probability of repeating the previously executed action (per agent step)"""
+    
     # PORT: checkpointing
     checkpoint_dir: str = "checkpoints"
     """checkpoints are saved to <checkpoint_dir>/<run_name>/latest.pt"""
@@ -288,14 +293,22 @@ if __name__ == "__main__":
         run_name = f"{args.env_id}__{args.exp_name}__{args.seed}__{int(time.time())}"
     checkpoint_path = os.path.join(args.checkpoint_dir, run_name, "latest.pt")
     # PORT: resolve the environment preset and overrides
-    env_config = make_config(
-        args.env_preset,
-        episodic_life=args.episodic_life,
-        max_episode_steps=args.max_episode_steps,
-        noop_max=args.noop_max,
-        fire_reset=args.fire_reset,
-        stack_padding=args.stack_padding,
-    )
+    # MiniGrid env ids go to minigrid_env.py, all others to atari_env.py (same interface)
+    if minigrid_env.is_minigrid_env(args.env_id):
+        env_lib = minigrid_env
+        env_config = minigrid_env.MiniGridConfig(sticky_prob=args.mg_sticky_prob)
+        env_label = "MiniGrid"
+    else:
+        env_lib = atari_env
+        env_config = atari_env.make_config(
+            args.env_preset,
+            episodic_life=args.episodic_life,
+            max_episode_steps=args.max_episode_steps,
+            noop_max=args.noop_max,
+            fire_reset=args.fire_reset,
+            stack_padding=args.stack_padding,
+        )
+        env_label = f"preset={args.env_preset}"
     if args.track:
         import wandb
 
@@ -317,7 +330,7 @@ if __name__ == "__main__":
             "hyperparameters",
             "|param|value|\n|-|-|\n%s" % ("\n".join([f"|{key}|{value}|" for key, value in vars(args).items()])),
         )
-        writer.add_text("env_config", describe(env_config))
+        writer.add_text("env_config", env_lib.describe(env_config))
     else:
         # PORT: same log directory; drop events a crashed run logged after the checkpoint
         writer = SummaryWriter(f"runs/{run_name}", purge_step=checkpoint["global_step"] + 1)
@@ -329,11 +342,10 @@ if __name__ == "__main__":
     torch.backends.cudnn.deterministic = args.torch_deterministic
 
     device = select_device(args.device, args.cuda)
-    print(f"device: {device} | env: {args.env_id}, preset={args.env_preset} ({describe(env_config)})")
-
+    print(f"device: {device} | env: {args.env_id}, {env_label} ({env_lib.describe(env_config)})")
     # env setup
     # PORT: gymnasium vector env with same-step autoreset instead of envpool (see atari_env.py)
-    envs = make_vector_env(args.env_id, args.num_envs, args.seed, env_config, args.vector_mode)
+    envs = env_lib.make_vector_env(args.env_id, args.num_envs, args.seed, env_config, args.vector_mode)
     assert isinstance(envs.single_action_space, gym.spaces.Discrete), "only discrete action space is supported"
 
     agent = Agent(envs).to(device)

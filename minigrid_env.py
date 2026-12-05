@@ -172,3 +172,7 @@ def make_vector_env(
         return gym.vector.AsyncVectorEnv(fns, autoreset_mode=mode, context="spawn", shared_memory=True)
     raise ValueError(f"vector_mode must be 'async' or 'sync', got {vector_mode!r}")
 
+def is_minigrid_env(env_id: str) -> bool:
+    """True for the env ids this module handles: MiniGrid-* and RoomChain-v0."""
+    return env_id.startswith("MiniGrid-") or env_id == "RoomChain-v0"
+
