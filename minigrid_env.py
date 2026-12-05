@@ -67,6 +67,12 @@ class PixelObs(gym.Wrapper):
     def _obs(self) -> np.ndarray:
         return np.stack(self._stack, axis=0)
 
+def agent_on_goal(env: gym.Env) -> bool:
+    """True if the agent stands on a goal cell."""
+    base = env.unwrapped
+    cell = base.grid.get(*base.agent_pos)
+    return cell is not None and cell.type == "goal"
+
 class GoalReward(gym.Wrapper):
     """Reward 1 when the agent reaches the goal, 0 otherwise.
 
@@ -76,9 +82,7 @@ class GoalReward(gym.Wrapper):
 
     def step(self, action):
         obs, reward, terminated, truncated, info = self.env.step(action)
-        base = self.env.unwrapped
-        cell = base.grid.get(*base.agent_pos)
-        at_goal = terminated and cell is not None and cell.type == "goal"
+        at_goal = terminated and agent_on_goal(self.env)
         info["minigrid_reward"] = float(reward)
         return obs, 1.0 if at_goal else 0.0, terminated, truncated, info
 
@@ -114,25 +118,87 @@ class StickyAction(gym.Wrapper):
         info["sticky_repeat"] = repeat
         return obs, reward, terminated, truncated, info
 
-class EpisodeStats(gym.Wrapper):
-    """At the end of an episode, info["episode"] holds its return "r" and length "l" (agent steps).
+def room_map(grid) -> np.ndarray:
+    """Room number of every cell, shape (width, height): 1, 2, ... from left to right, 0 for walls.
 
-    Same keys as atari_env.AtariEnv, so ppo_rnd.finished_games reads them unchanged.
+    A room is an area connected without passing a wall or a door. A door cell belongs to the
+    lower-numbered room next to it (the room before the door, seen from the left).
+    """
+    rooms = np.zeros((grid.width, grid.height), dtype=np.int64)
+
+    def neighbours(x, y):
+        for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+            if 0 <= nx < grid.width and 0 <= ny < grid.height:
+                yield nx, ny
+
+    def is_floor(x, y):  # anything the agent can stand on, except doors
+        obj = grid.get(x, y)
+        return obj is None or obj.type not in ("wall", "door")
+
+    number = 0
+    for x in range(grid.width):  # column by column, so rooms are numbered from left to right
+        for y in range(grid.height):
+            if rooms[x, y] or not is_floor(x, y):
+                continue
+            number += 1
+            rooms[x, y] = number
+            todo = [(x, y)]  # flood fill: give every connected floor cell the same number
+            while todo:
+                for nx, ny in neighbours(*todo.pop()):
+                    if not rooms[nx, ny] and is_floor(nx, ny):
+                        rooms[nx, ny] = number
+                        todo.append((nx, ny))
+    for x in range(grid.width):
+        for y in range(grid.height):
+            obj = grid.get(x, y)
+            if obj is not None and obj.type == "door":
+                rooms[x, y] = min(rooms[n] for n in neighbours(x, y) if rooms[n])
+    return rooms
+
+
+class EpisodeStats(gym.Wrapper):
+    """Episode statistics in `info`, read by ppo_rnd.finished_games and minigrid_logging.py.
+
+    Every step (and reset): info["agent_pos"] = the agent's cell (x, y) after the step.
+    At the end of an episode, info["episode"] holds
+      "r"  return,  "l"  length in agent steps (same keys as atari_env.AtariEnv),
+      "success"        1 if the goal was reached, else 0,
+      "cells"          number of distinct cells the agent stood on (start cell included),
+      "furthest_room"  highest room number reached (see room_map).
     In MiniGrid every episode end is a full game end (no lives).
     """
 
     def reset(self, *, seed=None, options=None):
+        obs, info = self.env.reset(seed=seed, options=options)
+        self._rooms = room_map(self.env.unwrapped.grid)
         self._return = 0.0
         self._length = 0
-        return self.env.reset(seed=seed, options=options)
+        pos = self._agent_pos()
+        self._cells = {pos}
+        self._furthest_room = int(self._rooms[pos])
+        info["agent_pos"] = np.array(pos)
+        return obs, info
 
     def step(self, action):
         obs, reward, terminated, truncated, info = self.env.step(action)
         self._return += reward
         self._length += 1
+        pos = self._agent_pos()
+        self._cells.add(pos)
+        self._furthest_room = max(self._furthest_room, int(self._rooms[pos]))
+        info["agent_pos"] = np.array(pos)
         if terminated or truncated:
-            info["episode"] = {"r": self._return, "l": self._length}
+            info["episode"] = {
+                "r": self._return,
+                "l": self._length,
+                "success": int(terminated and agent_on_goal(self.env)),                "cells": len(self._cells),
+                "furthest_room": self._furthest_room,
+            }
         return obs, reward, terminated, truncated, info
+
+    def _agent_pos(self) -> tuple[int, int]:
+        x, y = self.env.unwrapped.agent_pos
+        return int(x), int(y)
 
 @dataclass(frozen=True)
 class MiniGridConfig:

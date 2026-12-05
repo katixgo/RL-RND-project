@@ -15,7 +15,9 @@ from minigrid.core.actions import Actions
 from minigrid.core.constants import COLORS
 
 from minigrid_env import (
+    EpisodeStats,
     FixedLayout,
+    GoalReward,
     MiniGridConfig,
     StickyAction,
     is_minigrid_env,
@@ -125,6 +127,27 @@ def test_truncation_at_doorkey_limit():
         assert reward == 0.0 and not terminated
         assert truncated == (t == DOORKEY_LIMIT)
     assert info["episode"] == {"r": 0.0, "l": DOORKEY_LIMIT, "success": 0, "cells": 1, "furthest_room": 1}
+
+
+class RewardEveryStep(gym.Wrapper):
+    """Test helper: adds a reward of 0.5 to every step, so the return is positive without the goal."""
+
+    def step(self, action):
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        return obs, reward + 0.5, terminated, truncated, info
+
+
+def test_success_means_terminated_on_goal_not_positive_return():
+    env = EpisodeStats(RewardEveryStep(GoalReward(FixedLayout(gym.make(DOORKEY)))))
+    env.reset(seed=0)
+    for _ in range(DOORKEY_LIMIT):  # positive return, goal never reached
+        _, _, terminated, truncated, info = env.step(Actions.left)
+    assert truncated and not terminated
+    assert info["episode"]["r"] > 0 and info["episode"]["success"] == 0
+    env.reset(seed=0)
+    for action in shortest_actions(env):
+        _, _, terminated, _, info = env.step(action)
+    assert terminated and info["episode"]["success"] == 1
 
 
 def test_room_map_doorkey():
