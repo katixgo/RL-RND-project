@@ -6,7 +6,8 @@ Layout
   alternate between the 2nd and 4th interior row (y = 2 and y = 4), so every room needs two turns.
   Start: room 1, x = 1, on the row of the (non-existent) door before room 1, facing right.
   Goal: room N, x = 6N - 1, on the row of the (non-existent) door after room N.
-  The shortest path is then 11 actions in every room except the last one (8 actions, no door).
+  The shortest path is then 11 actions in every room with a door (a door must be entered from the
+  side: two turns) and 7 in the last room (the goal can be entered from any side: one turn).
   Episode limit: steps_per_room * N agent steps.
 
 Doors are one-way: toggling opens a closed door, but an open door can't be closed again.

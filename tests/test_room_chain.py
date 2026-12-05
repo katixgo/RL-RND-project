@@ -77,15 +77,18 @@ def place(env: RoomChainEnv, room: int, x: int, y: int, direction: int, exit_ope
 
 def scripted_path(num_rooms: int) -> list[int]:
     """Hand-written shortest path. In every room the agent starts on x = 1 of the entry row facing
-    right: turn towards the exit row, 2 steps, turn back, 4 steps to x = 5 (in the last room the
-    4th step reaches the goal); then open the exit door, step onto it and into the next room."""
+    right. Room with a door: turn towards the exit row, 2 steps, turn back, 4 steps to x = 5, open
+    the door, step onto it and into the next room (11 actions; a door must be entered from the
+    side, so two turns). Last room: 4 steps to x = 5, turn, 2 steps onto the goal (7 actions; the
+    goal can be entered from any side, so one turn)."""
     path = []
     for room in range(1, num_rooms + 1):
         up = door_row(room) < door_row(room - 1)
         turn, back = (Actions.left, Actions.right) if up else (Actions.right, Actions.left)
-        path += [turn, F, F, back, F, F, F, F]
         if room < num_rooms:
-            path += [Actions.toggle, F, F]
+            path += [turn, F, F, back, F, F, F, F, Actions.toggle, F, F]
+        else:
+            path += [F, F, F, F, turn, F, F]
     return [int(a) for a in path]
 
 
@@ -224,7 +227,7 @@ def test_truncation_at_steps_per_room_times_rooms():
     assert info["episode"]["l"] == 10 and info["episode"]["success"] == 0
 
 
-@pytest.mark.parametrize("num_rooms, per_room", [(1, [8]), (3, [11, 11, 8])])
+@pytest.mark.parametrize("num_rooms, per_room", [(1, [7]), (3, [11, 11, 7])])
 def test_scripted_shortest_path_solves_the_chain(num_rooms, per_room):
     env = make_env(ROOMCHAIN_ID, config(num_rooms=num_rooms))
     env.reset(seed=0)
