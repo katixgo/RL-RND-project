@@ -15,6 +15,9 @@ import gymnasium as gym
 import minigrid  # registers the MiniGrid-* env ids with gymnasium
 import numpy as np
 
+import room_chain  # registers RoomChain-v0 with gymnasium
+from room_chain import ROOMCHAIN_ID
+
 cv2.setNumThreads(1)  # one env per process; avoid oversubscribing CPU cores (as in atari_env.py)
 
 class FixedLayout(gym.Wrapper):
@@ -34,10 +37,11 @@ class FixedLayout(gym.Wrapper):
         return self.env.reset(seed=self.layout_seed, options=options)
 
 class PixelObs(gym.Wrapper):
-    """Observation: the last `stack_num` frames of the full map, grayscale, img_size x img_size, uint8.
+    """Observation: the last `stack_num` frames, grayscale, img_size x img_size, uint8.
 
-    Each frame: MiniGrid's RGB render of the whole grid (no view-cone highlight) -> grayscale
-    -> resize with INTER_AREA. After a reset the stack is padded with black frames, as in the
+    Each frame: the env's get_frame (no view-cone highlight) -> grayscale -> resize with
+    INTER_AREA. For MiniGrid's own envs get_frame is the whole grid; for RoomChain-v0 it is the
+    current room, already 84 x 84 (the resize then changes nothing). After a reset the stack is padded with black frames, as in the
     `paper` preset of atari_env.py. The newest frame is the last one, as for Atari.
     """
 
@@ -204,27 +208,54 @@ class EpisodeStats(gym.Wrapper):
 
 @dataclass(frozen=True)
 class MiniGridConfig:
-    """MiniGrid settings. Stage 2 adds the RoomChain settings."""
+    """MiniGrid settings. The room fields are RoomChain-v0 only and None for every other env."""
 
     sticky_prob: float = 0.25
     """probability of repeating the previously executed action (--mg-sticky-prob)"""
     layout_seed: int = 0
     """seed of MiniGrid's layout generator, the same in every episode and env"""
+    num_rooms: int | None = None
+    """RoomChain: number of rooms N (--mg-num-rooms)"""
+    steps_per_room: int | None = None
+    """RoomChain: episode limit = steps_per_room * N agent steps (--mg-steps-per-room)"""
+    room_tiles: int | None = None
+    """RoomChain: floor tiles per room (--mg-room-tiles)"""
+    room_max_shared: int | None = None
+    """RoomChain: most tile cells any two rooms share (--mg-room-max-shared)"""
 
-def make_config(**overrides) -> MiniGridConfig:
-    """MiniGridConfig with every override that is not None applied (as atari_env.make_config)."""
-    return MiniGridConfig(**{k: v for k, v in overrides.items() if v is not None})
+ROOM_FIELDS = ("num_rooms", "steps_per_room", "room_tiles", "room_max_shared")
+
+def make_config(env_id: str, **overrides) -> MiniGridConfig:
+    """MiniGridConfig with every override that is not None applied (as atari_env.make_config).
+
+    For RoomChain-v0 the room fields start from room_chain.DEFAULTS, so the config (and the
+    `env_config` text in TensorBoard) lists every value used. Other envs take no room fields.
+    """
+    values = {k: v for k, v in overrides.items() if v is not None}
+    if env_id == ROOMCHAIN_ID:
+        values = {**room_chain.DEFAULTS, **values}
+    elif any(k in values for k in ROOM_FIELDS):
+        raise ValueError(f"{', '.join(k for k in ROOM_FIELDS if k in values)}: only for {ROOMCHAIN_ID}")
+    return MiniGridConfig(**values)
 
 def describe(config: MiniGridConfig) -> str:
-    return ", ".join(f"{k}={v}" for k, v in asdict(config).items())
+    return ", ".join(f"{k}={v}" for k, v in asdict(config).items() if v is not None)
 
 def make_env(env_id: str, config: MiniGridConfig, seed: int = 0) -> gym.Env:
     """One MiniGrid env; wrappers from the inside out. `seed` drives only the sticky actions."""
-    env = gym.make(env_id)
+    room_kwargs = {k: getattr(config, k) for k in ROOM_FIELDS if getattr(config, k) is not None}
+    if env_id == ROOMCHAIN_ID:
+        env = gym.make(env_id, **room_kwargs)  # missing fields: room_chain.DEFAULTS
+        pixel_obs = partial(PixelObs, tile_size=room_chain.TILE_PIXELS)  # 7 cells * 12 px = 84 px
+    elif room_kwargs:
+        raise ValueError(f"{', '.join(room_kwargs)}: only for {ROOMCHAIN_ID}")
+    else:
+        env = gym.make(env_id)
+        pixel_obs = PixelObs
     env = FixedLayout(env, config.layout_seed)
     env = GoalReward(env)
     env = StickyAction(env, config.sticky_prob, seed)
-    env = PixelObs(env)
+    env = pixel_obs(env)
     env = EpisodeStats(env)
     return env
 
@@ -245,5 +276,5 @@ def make_vector_env(
 
 def is_minigrid_env(env_id: str) -> bool:
     """True for the env ids this module handles: MiniGrid-* and RoomChain-v0."""
-    return env_id.startswith("MiniGrid-") or env_id == "RoomChain-v0"
+    return env_id.startswith("MiniGrid-") or env_id == ROOMCHAIN_ID
 

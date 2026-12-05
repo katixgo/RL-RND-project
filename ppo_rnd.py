@@ -100,6 +100,8 @@ class Args:
     # RND arguments
     update_proportion: float = 0.25
     """proportion of exp used for predictor update"""
+    rnd_train_on_scored: bool = False
+    """PORT: train the RND predictor on the frames the intrinsic reward scored (every step's real next frame, including the last frame of an episode), as in the paper's Algorithm 1, instead of the rollout observations (default, as the reference). See README, differences."""
     int_coef: float = 1.0
     """coefficient of intrinsic reward (PORT: help text fixed, swapped with ext_coef in the original)"""
     ext_coef: float = 2.0
@@ -133,6 +135,14 @@ class Args:
     """MiniGrid: probability of repeating the previously executed action, per agent step (default 0.25)"""
     mg_bonus_window: Optional[int] = None
     """MiniGrid logging: number of recent iterations for the windowed bonus-vs-visits statistics (default 10)"""
+    mg_num_rooms: Optional[int] = None
+    """RoomChain-v0: number of rooms N (default 6)"""
+    mg_steps_per_room: Optional[int] = None
+    """RoomChain-v0: episode limit = this * N agent steps (default 40)"""
+    mg_room_tiles: Optional[int] = None
+    """RoomChain-v0: floor tiles per room (default 6)"""
+    mg_room_max_shared: Optional[int] = None
+    """RoomChain-v0: most tile cells any two rooms may share (default 2); limits N, see room_chain.max_rooms"""
 
     # PORT: checkpointing
     checkpoint_dir: str = "checkpoints"
@@ -233,15 +243,19 @@ def finished_games(infos: dict):
 # PORT: flags that only one environment family reads. Giving one for the other family is an
 # error, so that the logged settings always match what the run actually did.
 ATARI_ONLY_FLAGS = ("episodic_life", "max_episode_steps", "noop_max", "fire_reset", "stack_padding")
-MINIGRID_ONLY_FLAGS = ("mg_sticky_prob", "mg_bonus_window")
+ROOMCHAIN_ONLY_FLAGS = ("mg_num_rooms", "mg_steps_per_room", "mg_room_tiles", "mg_room_max_shared")
+MINIGRID_ONLY_FLAGS = ("mg_sticky_prob", "mg_bonus_window") + ROOMCHAIN_ONLY_FLAGS
 
 
 def check_env_flags(args: Args, is_minigrid: bool):
-    """Stop with an error if a flag of the other environment family was given."""
+    """Stop with an error if a flag of the other environment family (or a RoomChain-only flag for
+    another MiniGrid env) was given."""
     if is_minigrid:
         given = [k for k in ATARI_ONLY_FLAGS if getattr(args, k) is not None]
         if args.env_preset != "paper":  # has a default, so only a changed value is detectable
             given.append("env_preset")
+        if args.env_id != minigrid_env.ROOMCHAIN_ID:
+            given += [k for k in ROOMCHAIN_ONLY_FLAGS if getattr(args, k) is not None]
     else:
         given = [k for k in MINIGRID_ONLY_FLAGS if getattr(args, k) is not None]
     if given:
@@ -321,7 +335,14 @@ if __name__ == "__main__":
     check_env_flags(args, is_minigrid)
     if is_minigrid:
         env_lib = minigrid_env
-        env_config = minigrid_env.make_config(sticky_prob=args.mg_sticky_prob)
+        env_config = minigrid_env.make_config(
+            args.env_id,
+            sticky_prob=args.mg_sticky_prob,
+            num_rooms=args.mg_num_rooms,
+            steps_per_room=args.mg_steps_per_room,
+            room_tiles=args.mg_room_tiles,
+            room_max_shared=args.mg_room_max_shared,
+        )
         env_label = "MiniGrid"
     else:
         env_lib = atari_env
@@ -396,6 +417,11 @@ if __name__ == "__main__":
     logprobs = torch.zeros((args.num_steps, args.num_envs)).to(device)
     rewards = torch.zeros((args.num_steps, args.num_envs)).to(device)
     curiosity_rewards = torch.zeros((args.num_steps, args.num_envs)).to(device)
+    # PORT: the frames RND scored (newest frame only, uint8); kept only for --rnd-train-on-scored
+    scored_frames = (
+        torch.zeros((args.num_steps, args.num_envs, 84, 84), dtype=torch.uint8).to(device)
+        if args.rnd_train_on_scored else None
+    )
     dones = torch.zeros((args.num_steps, args.num_envs)).to(device)
     ext_values = torch.zeros((args.num_steps, args.num_envs)).to(device)
     int_values = torch.zeros((args.num_steps, args.num_envs)).to(device)
@@ -480,8 +506,11 @@ if __name__ == "__main__":
             rewards[step] = torch.tensor(reward).to(device).view(-1)
             next_obs, next_done = torch.from_numpy(next_obs_np).to(device), torch.Tensor(done).to(device)
             with torch.no_grad():  # PORT: no_grad (the original kept only `.data` of the result)
-                rnd_next_obs = normalize_obs(torch.from_numpy(last_frames_for_rnd(next_obs_np, infos)).to(device))
+                scored = torch.from_numpy(last_frames_for_rnd(next_obs_np, infos)).to(device)
+                rnd_next_obs = normalize_obs(scored)
                 curiosity_rewards[step] = intrinsic_reward(rnd_model, rnd_next_obs)  # PORT: moved to rnd.py
+                if scored_frames is not None:
+                    scored_frames[step] = scored
             if mg_logger is not None:
                 # PORT: raw intrinsic rewards (normalised only after the rollout), paired with the
                 # cells of the frames RND just scored
@@ -564,6 +593,10 @@ if __name__ == "__main__":
 
         # PORT: the RND input is normalized per minibatch below (same statistics, same values)
         # instead of once for the whole batch, to save GPU memory.
+        # PORT: frames the predictor trains on. Default (as the reference): the newest frame of each
+        # rollout observation. --rnd-train-on-scored: the frames scored in the rollout; they differ
+        # only at episode ends, where the scored last frame is not a rollout observation.
+        b_rnd_frames = scored_frames.reshape(-1, 84, 84) if scored_frames is not None else b_obs[:, 3]
 
         clipfracs = []
         for epoch in range(args.update_epochs):
@@ -573,7 +606,7 @@ if __name__ == "__main__":
                 mb_inds = b_inds[start:end]
 
                 # PORT: moved to rnd.py (same operations)
-                forward_loss = predictor_loss(rnd_model, normalize_obs(b_obs[mb_inds, 3]), args.update_proportion)
+                forward_loss = predictor_loss(rnd_model, normalize_obs(b_rnd_frames[mb_inds]), args.update_proportion)
                 _, newlogprob, entropy, new_ext_values, new_int_values = agent.get_action_and_value(
                     b_obs[mb_inds], b_actions.long()[mb_inds]
                 )

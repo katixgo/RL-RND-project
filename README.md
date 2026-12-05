@@ -199,6 +199,16 @@ GPU memory: the rollout stores `num_envs × num_steps` observations of 28 KB eac
 `--num-steps` change the batch size, which is a hyperparameter: results with fewer envs are
 not directly comparable to the paper.
 
+**RAM per env in `async` mode (known, not fixed).** Each env runs in its own process, started
+with `spawn`. A spawned process re-imports the main script, so every env worker imports
+`ppo_rnd.py` and with it torch: about 300-500 MB per worker instead of about 70 MB for the env
+code alone (measured on Windows: importing `minigrid_env` alone 66 MB, `ppo_rnd` 528 MB).
+32 async envs therefore need about 10 GB of RAM, 128 envs about 40-60 GB. When RAM runs out,
+the system swaps and the run nearly stops (no error message). Workaround: `--vector-mode sync`
+runs all envs in the main process (one process, about 0.6 GB). Measured on a laptop
+(RTX 3050, DoorKey-8x8, RND): 32 envs sync 736 steps/s; 8 envs async 571; 8 envs sync 507.
+This affects Atari in the same way (same `make_vector_env` design).
+
 ### Checkpoints and resuming
 
 A checkpoint is saved every 50 iterations (`--checkpoint-every N`, 0 = only at the end) to
@@ -230,6 +240,13 @@ Weights & Biases: run `uv run wandb login` once, then add `--track`
 Logged scalars are CleanRL's, plus `charts/episode_rooms` (rooms visited in an episode) and
 `charts/total_rooms` (rooms visited so far) for Montezuma's Revenge and Pitfall. The room
 number is read from game RAM, as in the original code (address 3 for Montezuma, 1 for Pitfall).
+
+#### Standard settings for grid-world runs
+
+All MiniGrid runs use **32 envs in sync mode** (`--num-envs 32 --vector-mode sync`), so their
+results stay comparable with each other, and `--update-proportion 1.0`. The latter follows the
+RND paper's rule for the predictor's share of each batch, 32 / num_envs: with 128 envs it is
+0.25 (the default), with 32 envs 1.0. The Atari runs stay on commit `8b26e1d`, also with 32 envs.
 
 #### MiniGrid statistics (`minigrid/...`, MiniGrid env ids only; see `minigrid_logging.py`)
 
@@ -355,6 +372,18 @@ With `--env-preset cleanrl --int-reward-norm cleanrl --anneal-lr --max-grad-norm
 3. **Intrinsic reward at an episode end** is computed from the real last observation
    (`final_obs`), as the reference effectively does. *Deviation from the original RND code*,
    which used the first observation of the new episode there.
+   **Known side effect (port bug, fixed behind a flag):** the predictor trains on the rollout
+   observations (`b_obs`). With same-step autoreset (point 2) the last frame of an episode is
+   scored but is never a rollout observation, so the predictor never trains on it and its bonus
+   never falls. This holds for terminated and truncated episodes, in MiniGrid and in Atari.
+   It matters where the last frame looks like no other frame: in DoorKey the frame with the
+   agent on the goal kept a mean bonus of 70–81 over 3,115 visits while other cells fell to
+   about 0.1. The reference doesn't have this: envpool's extra reset step stores the last frame
+   as a rollout observation. `--rnd-train-on-scored` trains the predictor on the scored frames
+   (each step's real next frame, including last frames), as in the paper's Algorithm 1. It
+   changes only the predictor's training frames; observation statistics still come from the
+   rollout observations. Default off, so earlier runs (Atari on 8b26e1d included) are reproduced
+   exactly.
 4. **Logging:** returns are unclipped full-game scores logged at game over *or* step cap. The
    reference logs only at game over, and its return counter is not reset at the step cap.
    Lengths count agent steps only. Room scalars were added.

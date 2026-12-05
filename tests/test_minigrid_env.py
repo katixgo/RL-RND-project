@@ -193,7 +193,7 @@ def test_sticky_repeat_rate_matches_probability():
 
 
 def test_sticky_never_repeats_on_first_step():
-    env = make_env(DOORKEY, make_config(sticky_prob=1.0))  # p=1: every later step repeats
+    env = make_env(DOORKEY, make_config(DOORKEY, sticky_prob=1.0))  # p=1: every later step repeats
     for _ in range(2):  # also after a second reset
         env.reset(seed=0)
         start_dir = env.unwrapped.agent_dir
@@ -216,7 +216,7 @@ def test_sticky_zero_is_deterministic():
 
 def test_sticky_pattern_depends_only_on_seed():
     def pattern(seed):
-        env = make_env(DOORKEY, make_config(sticky_prob=0.25))
+        env = make_env(DOORKEY, make_config(DOORKEY, sticky_prob=0.25))
         env.reset(seed=seed)
         return [env.step(Actions.left)[4]["sticky_repeat"] for _ in range(200)]
 
@@ -226,7 +226,7 @@ def test_sticky_pattern_depends_only_on_seed():
 
 def test_sticky_prob_must_be_a_probability():
     with pytest.raises(ValueError):
-        make_env(DOORKEY, make_config(sticky_prob=1.5))
+        make_env(DOORKEY, make_config(DOORKEY, sticky_prob=1.5))
 
 
 # ---------------------------------------------------------------- vector env
@@ -253,8 +253,8 @@ def test_vector_env_same_step_autoreset(vector_mode):
 
 # ---------------------------------------------------------------- config and flags in ppo_rnd.py
 def test_make_config_ignores_none():
-    assert make_config(sticky_prob=None) == MiniGridConfig()
-    assert make_config(sticky_prob=0.1).sticky_prob == 0.1
+    assert make_config(DOORKEY, sticky_prob=None) == MiniGridConfig()
+    assert make_config(DOORKEY, sticky_prob=0.1).sticky_prob == 0.1
 
 
 def test_env_id_routing():
@@ -268,6 +268,12 @@ def test_env_id_routing():
     (DOORKEY, {"env_preset": "cleanrl"}),
     ("Breakout-v5", {"mg_sticky_prob": 0.1}),
     ("Breakout-v5", {"mg_bonus_window": 5}),
+    ("Breakout-v5", {"mg_num_rooms": 3}),
+    (DOORKEY, {"mg_num_rooms": 3}),  # RoomChain-only flags are refused for other MiniGrid envs
+    (DOORKEY, {"mg_steps_per_room": 10}),
+    (DOORKEY, {"mg_room_tiles": 4}),
+    (DOORKEY, {"mg_room_max_shared": 1}),
+    ("RoomChain-v0", {"noop_max": 5}),
 ])
 def test_flag_of_other_env_family_stops_the_run(env_id, flags):
     with pytest.raises(SystemExit):
@@ -278,6 +284,8 @@ def test_flag_of_other_env_family_stops_the_run(env_id, flags):
     (DOORKEY, {}),
     (DOORKEY, {"mg_sticky_prob": 0.1}),
     (DOORKEY, {"mg_bonus_window": 5}),
+    ("RoomChain-v0", {"mg_sticky_prob": 0.0, "mg_num_rooms": 3, "mg_steps_per_room": 10,
+                      "mg_room_tiles": 4, "mg_room_max_shared": 1}),
     ("Breakout-v5", {"noop_max": 5}),
     ("Breakout-v5", {}),
 ])
