@@ -246,7 +246,15 @@ number is read from game RAM, as in the original code (address 3 for Montezuma, 
 All MiniGrid runs use **32 envs in sync mode** (`--num-envs 32 --vector-mode sync`), so their
 results stay comparable with each other, and `--update-proportion 1.0`. The latter follows the
 RND paper's rule for the predictor's share of each batch, 32 / num_envs: with 128 envs it is
-0.25 (the default), with 32 envs 1.0. The Atari runs stay on commit `8b26e1d`, also with 32 envs.
+0.25 (the default), with 32 envs 1.0.
+
+All grid-world runs also use **`--rnd-train-on-scored`**, so the predictor trains on the last
+frame of every episode too (see section 4, point 3). Runs without it (`sanity_rnd_det`,
+`sanity_ppo_det`) are "before the fix" and count only as evidence for that bug.
+
+Atari: the runs on commit `8b26e1d` (32 envs) are pilots, before the fix. The runs for the
+report use `--rnd-train-on-scored` as well. With the flag off, the current code trains exactly
+as `8b26e1d` (checked with `same_scalars.py`, see experiment_log.md).
 
 #### MiniGrid statistics (`minigrid/...`, MiniGrid env ids only; see `minigrid_logging.py`)
 
