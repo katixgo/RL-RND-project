@@ -162,7 +162,8 @@ class EpisodeStats(gym.Wrapper):
     Every step (and reset): info["agent_pos"] = the agent's cell (x, y) after the step.
     At the end of an episode, info["episode"] holds
       "r"  return,  "l"  length in agent steps (same keys as atari_env.AtariEnv),
-      "success"        1 if the goal was reached, else 0,
+      "success"        1 if the episode terminated with the agent on a goal cell, else 0
+                       (independent of the reward, so other rewards or penalties don't count),
       "cells"          number of distinct cells the agent stood on (start cell included),
       "furthest_room"  highest room number reached (see room_map).
     In MiniGrid every episode end is a full game end (no lives).
@@ -191,7 +192,8 @@ class EpisodeStats(gym.Wrapper):
             info["episode"] = {
                 "r": self._return,
                 "l": self._length,
-                "success": int(terminated and agent_on_goal(self.env)),                "cells": len(self._cells),
+                "success": int(terminated and agent_on_goal(self.env)),
+                "cells": len(self._cells),
                 "furthest_room": self._furthest_room,
             }
         return obs, reward, terminated, truncated, info

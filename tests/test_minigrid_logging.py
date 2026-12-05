@@ -1,0 +1,148 @@
+"""Tests for minigrid_logging.py. Run with: uv run pytest -q
+
+They cover the pairing of intrinsic rewards with cells, the Spearman correlation, and the
+statistics the logger collects.
+"""
+
+import numpy as np
+import pytest
+from minigrid.core.actions import Actions
+
+from minigrid_env import MiniGridConfig, make_env, make_vector_env
+from minigrid_logging import MiniGridLogger, average_ranks, scored_positions, spearman
+from rnd import last_frames_for_rnd
+from test_minigrid_env import DOORKEY, DOORKEY_LIMIT, shortest_actions
+
+NO_STICKY = MiniGridConfig(sticky_prob=0.0)
+
+
+class FakeWriter:
+    """Records add_scalar calls instead of writing TensorBoard files."""
+
+    def __init__(self):
+        self.scalars = []
+
+    def add_scalar(self, tag, value, step):
+        self.scalars.append((tag, float(value), step))
+
+    def values(self, tag):
+        return [v for t, v, _ in self.scalars if t == tag]
+
+
+# ---------------------------------------------------------------- pairing reward <-> cell
+def test_scored_position_belongs_to_the_frame_rnd_scores():
+    """At every step, also at episode ends, the position is that of the frame RND scores.
+
+    Two single envs get the same actions as the vector env. They are not reset automatically,
+    so after each step their frame and position are the real next observation.
+    """
+    envs = make_vector_env(DOORKEY, 2, seed=1, config=NO_STICKY, vector_mode="sync")
+    singles = [make_env(DOORKEY, NO_STICKY) for _ in range(2)]
+    try:
+        envs.reset(seed=1)
+        for env in singles:
+            env.reset(seed=1)
+        script = shortest_actions(singles[0])  # env 0 reaches the goal early, env 1 runs to the limit
+        rng = np.random.default_rng(0)
+        episode_ends = 0
+        for t in range(DOORKEY_LIMIT + 20):
+            actions = rng.integers(7, size=2)
+            if t < len(script):
+                actions[0] = script[t]
+            next_obs, _, _, _, infos = envs.step(actions)
+            frames = last_frames_for_rnd(next_obs, infos)
+            positions = scored_positions(infos)
+            for i, env in enumerate(singles):
+                obs, _, terminated, truncated, info = env.step(int(actions[i]))
+                assert np.array_equal(frames[i], obs[3])
+                assert tuple(positions[i]) == tuple(info["agent_pos"])
+                if terminated or truncated:
+                    episode_ends += 1
+                    env.reset(seed=1)
+        assert episode_ends >= 3  # env 0 at the goal (and later at the limit), env 1 at the limit
+    finally:
+        envs.close()
+
+
+# ---------------------------------------------------------------- Spearman
+def test_average_ranks_with_ties():
+    assert average_ranks(np.array([10.0, 30.0, 20.0])).tolist() == [1, 3, 2]
+    assert average_ranks(np.array([5.0, 1.0, 5.0, 3.0])).tolist() == [3.5, 1, 3.5, 2]
+
+
+def test_spearman_known_values():
+    a = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+    assert spearman(a, a**3) == pytest.approx(1.0)  # any increasing function: +1
+    assert spearman(a, -a) == pytest.approx(-1.0)
+    # by hand: ranks (1, 2.5, 2.5, 4) and (1, 2, 3, 4), both with mean 2.5;
+    # covariance 1.125, variances 1.125 and 1.25 -> correlation 1.125 / sqrt(1.125 * 1.25) = sqrt(0.9)
+    assert spearman(np.array([1.0, 2.0, 2.0, 3.0]), np.array([1.0, 2.0, 3.0, 4.0])) == pytest.approx(np.sqrt(0.9))
+    assert np.isnan(spearman(np.array([1.0, 2.0]), np.array([2.0, 1.0])))  # too few values
+    assert np.isnan(spearman(a, np.ones(5)))  # constant
+
+
+# ---------------------------------------------------------------- the logger
+def fake_infos(agent_pos, final=None):
+    """infos as the vector env returns them; final: {env index: (last cell, episode dict)}."""
+    infos = {"agent_pos": np.array(agent_pos), "_agent_pos": np.ones(len(agent_pos), bool)}
+    if final:
+        n = len(agent_pos)
+        done = np.array([i in final for i in range(n)])
+        last = np.array([final[i][0] if i in final else (0, 0) for i in range(n)])
+        keys = ("r", "l", "success", "cells", "furthest_room")
+        episode = {k: np.array([final[i][1][k] if i in final else 0 for i in range(n)]) for k in keys}
+        infos["final_obs"] = np.empty(n, dtype=object)
+        infos["_final_obs"] = done
+        infos["final_info"] = {"agent_pos": last, "_agent_pos": done, "episode": episode, "_episode": done}
+    return infos
+
+
+def test_logger_counts_visits_and_rewards_per_cell():
+    log = MiniGridLogger(DOORKEY, NO_STICKY)
+    assert log.reachable.sum() == 4 * 6 + 1 + 6  # left room, door, right room (key and goal included)
+    writer = FakeWriter()
+    log.on_step(fake_infos([(1, 1), (1, 1)]), np.array([2.0, 4.0]), writer, 2)
+    log.on_step(fake_infos([(1, 1), (6, 6)]), np.array([6.0, 1.0]), writer, 4)
+    assert log.visits[1, 1] == 3 and log.visits[6, 6] == 1  # two envs on one cell count twice
+    assert log.mean_int_reward()[1, 1] == pytest.approx(4.0) and log.mean_int_reward()[6, 6] == 1.0
+    assert np.isnan(log.mean_int_reward()[2, 2])  # never visited
+    assert log.visited_share() == pytest.approx(2 / 31)
+    assert log.rooms_visited == {1, 2}
+
+
+def test_logger_uses_final_cell_and_writes_episode_stats():
+    log = MiniGridLogger(DOORKEY, NO_STICKY)
+    writer = FakeWriter()
+    episode = {"r": 1.0, "l": 17, "success": 1, "cells": 10, "furthest_room": 2}
+    # env 0 reached the goal (6, 6) in this step; agent_pos already shows the new start (3, 4)
+    log.on_step(fake_infos([(3, 4), (2, 2)], final={0: ((6, 6), episode)}), np.array([5.0, 1.0]), writer, 100)
+    assert log.visits[6, 6] == 1 and log.visits[3, 4] == 0
+    assert writer.values("minigrid/episode_success") == [1.0]
+    assert writer.values("minigrid/episode_cells") == [10.0]
+    assert writer.values("minigrid/episode_furthest_room") == [2.0]
+    assert log.first_success_step == 100
+    log.on_step(fake_infos([(3, 4), (2, 2)], final={0: ((6, 6), episode)}), np.array([5.0, 1.0]), writer, 200)
+    assert log.first_success_step == 100  # only the first one counts
+    assert writer.values("minigrid/first_success_step") == [100.0]
+
+
+def test_logger_correlation_and_state_round_trip(tmp_path):
+    log = MiniGridLogger(DOORKEY, NO_STICKY)
+    writer = FakeWriter()
+    # bonus exactly 1/sqrt(n) at the time of each visit: rarely visited cells have a higher mean
+    for cell, n in (((1, 1), 1), ((2, 2), 4), ((3, 3), 9), ((4, 4), 16)):
+        for k in range(1, n + 1):
+            log.on_step(fake_infos([cell]), np.array([1 / np.sqrt(k)]), writer, k)
+    assert log.bonus_count_correlation() == pytest.approx(1.0)
+    log.log_iteration(writer, 50)
+    assert writer.values("minigrid/bonus_count_spearman") == [pytest.approx(1.0)]
+    assert writer.values("minigrid/rooms_visited") == [1.0]
+
+    copy = MiniGridLogger(DOORKEY, NO_STICKY)
+    copy.load_state(log.state())
+    assert np.array_equal(copy.visits, log.visits) and copy.rooms_visited == log.rooms_visited
+
+    log.save_arrays(str(tmp_path), update=7)
+    saved = np.load(tmp_path / "minigrid_cells_000007.npz")
+    assert np.array_equal(saved["visits"], log.visits)
+    assert np.array_equal(saved["mean_int_reward"], log.mean_int_reward(), equal_nan=True)
