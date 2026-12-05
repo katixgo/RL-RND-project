@@ -231,6 +231,34 @@ Logged scalars are CleanRL's, plus `charts/episode_rooms` (rooms visited in an e
 `charts/total_rooms` (rooms visited so far) for Montezuma's Revenge and Pitfall. The room
 number is read from game RAM, as in the original code (address 3 for Montezuma, 1 for Pitfall).
 
+#### MiniGrid statistics (`minigrid/...`, MiniGrid env ids only; see `minigrid_logging.py`)
+
+A *cell* is the agent's position (x, y). Each intrinsic reward is counted at the cell of the
+frame RND scored (at an episode end: the last cell of the old episode). Only training steps
+count, not the random steps of the observation-normalisation phase, so the visit counts add up
+to `global_step`. Intrinsic rewards are *raw* (before the division by their running std).
+
+| Tag | Meaning |
+|---|---|
+| `episode_success`, `episode_length`, `episode_cells`, `episode_furthest_room` | per episode: goal reached (terminated on a goal cell), length, distinct cells visited, highest room number reached |
+| `cells_visited_share`, `rooms_visited`, `first_success_step` | over training: share of reachable cells ever visited, rooms ever visited, global step of the first success |
+| `bonus_count_spearman` | Spearman correlation between the mean intrinsic reward per cell **over the whole run** and 1/sqrt(n), n = cumulative visit count |
+| `bonus_count_spearman_window` | the same with the mean intrinsic reward over the **last K iterations** only (`--mg-bonus-window K`, default 10), n still cumulative; cells not visited in the window are left out |
+| `bonus_count_slope_window` | least-squares slope of log(windowed mean intrinsic reward) vs. log(n) |
+
+**Sign convention.** Both Spearman curves: **positive = cells with fewer visits have a higher
+bonus**; 0 = no relation. The slope has the **opposite sign** because it is taken against
+log(n), not 1/sqrt(n): fewer visits / higher bonus gives a **negative** slope. A count-based
+bonus 1/sqrt(n) has slope -0.5 (and Spearman +1).
+
+Why two versions: early in training every frame gets a high bonus, so the whole-run mean also
+depends on *when* a cell was visited; the windowed mean shows the bonus as it is now.
+
+With each checkpoint, `checkpoints/<run_name>/minigrid_cells_<iteration>.npz` stores the
+arrays (indexed `[x, y]`): `visits` (cumulative n), `mean_int_reward` (whole run),
+`window_visits` and `window_mean_int_reward` (last K iterations), `bonus_window` (K), and
+`rooms` (room number per cell, 0 = wall). Unvisited cells have `nan` as mean reward.
+
 ---
 
 ## 3. Verification against the CleanRL reference

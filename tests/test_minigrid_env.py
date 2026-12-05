@@ -267,6 +267,7 @@ def test_env_id_routing():
     (DOORKEY, {"max_episode_steps": 200}),
     (DOORKEY, {"env_preset": "cleanrl"}),
     ("Breakout-v5", {"mg_sticky_prob": 0.1}),
+    ("Breakout-v5", {"mg_bonus_window": 5}),
 ])
 def test_flag_of_other_env_family_stops_the_run(env_id, flags):
     with pytest.raises(SystemExit):
@@ -276,6 +277,7 @@ def test_flag_of_other_env_family_stops_the_run(env_id, flags):
 @pytest.mark.parametrize("env_id, flags", [
     (DOORKEY, {}),
     (DOORKEY, {"mg_sticky_prob": 0.1}),
+    (DOORKEY, {"mg_bonus_window": 5}),
     ("Breakout-v5", {"noop_max": 5}),
     ("Breakout-v5", {}),
 ])

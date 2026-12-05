@@ -131,6 +131,8 @@ class Args:
     # PORT: MiniGrid settings (see minigrid_env.py); used only for MiniGrid-* and RoomChain-v0 env ids
     mg_sticky_prob: Optional[float] = None
     """MiniGrid: probability of repeating the previously executed action, per agent step (default 0.25)"""
+    mg_bonus_window: Optional[int] = None
+    """MiniGrid logging: number of recent iterations for the windowed bonus-vs-visits statistics (default 10)"""
 
     # PORT: checkpointing
     checkpoint_dir: str = "checkpoints"
@@ -231,7 +233,7 @@ def finished_games(infos: dict):
 # PORT: flags that only one environment family reads. Giving one for the other family is an
 # error, so that the logged settings always match what the run actually did.
 ATARI_ONLY_FLAGS = ("episodic_life", "max_episode_steps", "noop_max", "fire_reset", "stack_padding")
-MINIGRID_ONLY_FLAGS = ("mg_sticky_prob",)
+MINIGRID_ONLY_FLAGS = ("mg_sticky_prob", "mg_bonus_window")
 
 
 def check_env_flags(args: Args, is_minigrid: bool):
@@ -372,7 +374,7 @@ if __name__ == "__main__":
     assert isinstance(envs.single_action_space, gym.spaces.Discrete), "only discrete action space is supported"
 
     # PORT: MiniGrid statistics (visit counts, intrinsic reward per cell, ...); None for Atari
-    mg_logger = MiniGridLogger(args.env_id, env_config) if is_minigrid else None
+    mg_logger = MiniGridLogger(args.env_id, env_config, args.mg_bonus_window) if is_minigrid else None
 
     agent = Agent(envs).to(device)
     rnd_model = RNDModel(4, envs.single_action_space.n).to(device)

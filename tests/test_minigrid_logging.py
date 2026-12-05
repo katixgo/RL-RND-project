@@ -10,7 +10,7 @@ import pytest
 from minigrid.core.actions import Actions
 
 from minigrid_env import MiniGridConfig, make_env, make_vector_env
-from minigrid_logging import MiniGridLogger, average_ranks, scored_positions, spearman
+from minigrid_logging import MiniGridLogger, average_ranks, log_log_slope, scored_positions, spearman
 from rnd import last_frames_for_rnd
 from test_minigrid_env import DOORKEY, DOORKEY_LIMIT, shortest_actions
 
@@ -150,6 +150,90 @@ def test_logger_correlation_and_state_round_trip(tmp_path):
     assert np.array_equal(saved["mean_int_reward"], log.mean_int_reward(), equal_nan=True)
 
 
+def test_visit_counts_sum_to_agent_steps():
+    """Every agent step is counted exactly once, also across episode ends (goal and step limit)."""
+    envs = make_vector_env(DOORKEY, 2, seed=1, config=NO_STICKY, vector_mode="sync")
+    log = MiniGridLogger(DOORKEY, NO_STICKY, bonus_window=3)
+    writer = FakeWriter()
+    start = make_env(DOORKEY, NO_STICKY)
+    start.reset(seed=1)
+    script = shortest_actions(start)  # env 0 follows it and reaches the goal early
+    try:
+        envs.reset(seed=1)
+        rng = np.random.default_rng(0)
+        steps, iteration_length = DOORKEY_LIMIT + 60, 128
+        for t in range(steps):
+            actions = rng.integers(7, size=2)
+            if t < len(script):
+                actions[0] = script[t]
+            _, _, _, _, infos = envs.step(actions)
+            log.on_step(infos, rng.random(2), writer, 2 * (t + 1))
+            if (t + 1) % iteration_length == 0:
+                log.log_iteration(writer, 2 * (t + 1))
+    finally:
+        envs.close()
+    assert writer.values("minigrid/episode_success") == [1.0, 0.0, 0.0]  # goal, then 2x step limit
+    assert log.visits.sum() == 2 * steps
+    assert log.window_visits().sum() == 2 * 3 * iteration_length  # the last 3 finished iterations
+    assert log.iter_visits.sum() == 2 * (steps % iteration_length)  # the unfinished iteration
+
+
+def test_window_uses_only_the_last_k_iterations():
+    log = MiniGridLogger(DOORKEY, NO_STICKY, bonus_window=2)
+    writer = FakeWriter()
+    for rewards in ([100.0, 100.0, 100.0], [10.0], [20.0]):  # three iterations on cell (1, 1)
+        for r in rewards:
+            log.on_step(fake_infos([(1, 1)]), np.array([r]), writer, 0)
+        log.log_iteration(writer, 0)
+    assert log.visits[1, 1] == 5 and log.mean_int_reward()[1, 1] == pytest.approx(330 / 5)
+    assert log.window_visits()[1, 1] == 2  # only iterations 2 and 3
+    assert log.window_mean_int_reward()[1, 1] == pytest.approx(15.0)
+
+
+def test_window_statistics_of_a_count_based_bonus():
+    """A bonus of exactly 1/sqrt(n): Spearman +1 (fewer visits, higher bonus) and slope -0.5."""
+    log = MiniGridLogger(DOORKEY, NO_STICKY)
+    writer = FakeWriter()
+    for cell, n in (((1, 1), 1), ((2, 2), 4), ((3, 3), 9), ((4, 4), 16)):
+        for _ in range(n):
+            log.on_step(fake_infos([cell]), np.array([1 / np.sqrt(n)]), writer, 0)
+    log.log_iteration(writer, 10)
+    assert writer.values("minigrid/bonus_count_spearman_window") == [pytest.approx(1.0)]
+    assert writer.values("minigrid/bonus_count_slope_window") == [pytest.approx(-0.5)]
+
+
+def test_log_log_slope_edge_cases():
+    assert log_log_slope(np.array([2.0, 8.0]), np.array([4.0, 1.0])) == pytest.approx(-1.0)
+    assert np.isnan(log_log_slope(np.array([1.0, 2.0]), np.array([3.0, 3.0])))  # one visit count only
+    # a bonus of 0 is left out: what remains has a single visit count
+    assert np.isnan(log_log_slope(np.array([0.0, 2.0, 3.0]), np.array([1.0, 5.0, 5.0])))
+
+
+def test_window_survives_resume_and_is_saved(tmp_path):
+    log = MiniGridLogger(DOORKEY, NO_STICKY, bonus_window=2)
+    writer = FakeWriter()
+    for r in (1.0, 2.0, 3.0):
+        log.on_step(fake_infos([(1, 1), (2, 2)]), np.array([r, r]), writer, 0)
+        log.log_iteration(writer, 0)
+    log.on_step(fake_infos([(3, 3)]), np.array([9.0]), writer, 0)  # unfinished iteration
+
+    copy = MiniGridLogger(DOORKEY, NO_STICKY, bonus_window=2)
+    copy.load_state(log.state())
+    assert np.array_equal(copy.window_mean_int_reward(), log.window_mean_int_reward(), equal_nan=True)
+    assert np.array_equal(copy.iter_visits, log.iter_visits)
+
+    log.save_arrays(str(tmp_path), update=3)
+    saved = np.load(tmp_path / "minigrid_cells_000003.npz")
+    assert saved["bonus_window"] == 2
+    assert np.array_equal(saved["window_visits"], log.window_visits())
+    assert np.array_equal(saved["window_mean_int_reward"], log.window_mean_int_reward(), equal_nan=True)
+
+
+def test_bonus_window_must_be_positive():
+    with pytest.raises(ValueError):
+        MiniGridLogger(DOORKEY, NO_STICKY, bonus_window=0)
+
+
 # ---------------------------------------------------------------- wired into ppo_rnd.py
 def run_training(tmp_path, *extra):
     """Short ppo_rnd.py run in tmp_path: 2 envs x 16 steps = 32 steps per iteration, 4 iterations."""
@@ -160,7 +244,7 @@ def run_training(tmp_path, *extra):
     script = Path(__file__).resolve().parents[1] / "ppo_rnd.py"
     cmd = [sys.executable, str(script), "--env-id", DOORKEY, "--num-envs", "2", "--num-steps", "16",
            "--num-iterations-obs-norm-init", "1", "--total-timesteps", "128", "--vector-mode", "sync",
-           "--checkpoint-every", "1", "--checkpoint-dir", str(tmp_path / "ck"), *extra]
+           "--checkpoint-every", "1", "--checkpoint-dir", str(tmp_path / "ck"), "--mg-bonus-window", "2", *extra]
     out = subprocess.run(cmd, cwd=tmp_path, capture_output=True, text=True, timeout=300)
     assert out.returncode == 0, out.stderr
     return out.stdout
@@ -179,13 +263,15 @@ def test_training_run_logs_minigrid_stats_and_resumes(tmp_path):
 
     run_training(tmp_path, "--resume", run_dir)  # iterations 2 to 4, counts continue
     last = np.load(f"{run_dir}/minigrid_cells_000004.npz")
-    assert last["visits"].sum() == 4 * 32
     assert (last["visits"] >= first["visits"]).all()
-    state = torch.load(f"{run_dir}/latest.pt", weights_only=False)["minigrid"]
-    assert np.array_equal(state["visits"], last["visits"])
+    checkpoint = torch.load(f"{run_dir}/latest.pt", weights_only=False)
+    assert last["visits"].sum() == checkpoint["global_step"] == 4 * 32  # one count per agent step
+    assert last["window_visits"].sum() == 2 * 32  # --mg-bonus-window 2: the last 2 iterations
+    assert np.array_equal(checkpoint["minigrid"]["visits"], last["visits"])
 
     (tb_dir,) = glob.glob(str(tmp_path / "runs" / "*"))
     acc = EventAccumulator(tb_dir)
     acc.Reload()
     tags = set(acc.Tags()["scalars"])
-    assert {"minigrid/cells_visited_share", "minigrid/rooms_visited", "minigrid/bonus_count_spearman"} <= tags
+    assert {"minigrid/cells_visited_share", "minigrid/rooms_visited", "minigrid/bonus_count_spearman",
+            "minigrid/bonus_count_spearman_window", "minigrid/bonus_count_slope_window"} <= tags
