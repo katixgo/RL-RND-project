@@ -22,6 +22,7 @@ from minigrid_env import (
     make_config,
     make_env,
     make_vector_env,
+    room_map,
 )
 from ppo_rnd import Args, check_env_flags, finished_games
 
@@ -111,7 +112,8 @@ def test_reward_one_only_at_goal():
         _, reward, terminated, truncated, info = env.step(action)
         at_end = t == len(path)
         assert (reward, terminated, truncated) == ((1.0, True, False) if at_end else (0.0, False, False))
-    assert info["episode"] == {"r": 1.0, "l": len(path)}
+    assert info["episode"] == {"r": 1.0, "l": len(path), "success": 1, "cells": 10, "furthest_room": 2}
+    # cells: the start cell + one new cell per "forward" in the 17-action path (9 of them)
     assert 0 < info["minigrid_reward"] < 1  # MiniGrid's own reward is step-discounted
 
 
@@ -122,7 +124,34 @@ def test_truncation_at_doorkey_limit():
         _, reward, terminated, truncated, info = env.step(Actions.left)  # turning never ends an episode
         assert reward == 0.0 and not terminated
         assert truncated == (t == DOORKEY_LIMIT)
-    assert info["episode"] == {"r": 0.0, "l": DOORKEY_LIMIT}
+    assert info["episode"] == {"r": 0.0, "l": DOORKEY_LIMIT, "success": 0, "cells": 1, "furthest_room": 1}
+
+
+def test_room_map_doorkey():
+    env = make_env(DOORKEY, NO_STICKY)
+    env.reset(seed=0)
+    expected = np.array([  # rows = y, as on screen; 0 = wall, door at (5, 2) belongs to room 1
+        [0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 1, 1, 1, 1, 0, 2, 0],
+        [0, 1, 1, 1, 1, 1, 2, 0],
+        [0, 1, 1, 1, 1, 0, 2, 0],
+        [0, 1, 1, 1, 1, 0, 2, 0],
+        [0, 1, 1, 1, 1, 0, 2, 0],
+        [0, 1, 1, 1, 1, 0, 2, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0],
+    ])
+    assert np.array_equal(room_map(env.unwrapped.grid).T, expected)
+
+
+def test_agent_pos_in_info_and_distinct_cells():
+    env = make_env(DOORKEY, NO_STICKY)
+    _, info = env.reset(seed=0)
+    assert tuple(info["agent_pos"]) == (3, 4)  # start cell, facing down
+    positions = [tuple(env.step(Actions.forward)[4]["agent_pos"]) for _ in range(3)]
+    assert positions == [(3, 5), (3, 6), (3, 6)]  # the third step bumps into the wall
+    for _ in range(DOORKEY_LIMIT - 3):
+        _, _, _, truncated, info = env.step(Actions.left)
+    assert truncated and info["episode"]["cells"] == 3
 
 
 # ---------------------------------------------------------------- sticky actions
@@ -192,6 +221,9 @@ def test_vector_env_same_step_autoreset(vector_mode):
         for i in range(2):
             assert np.array_equal(infos["final_obs"][i][:3], prev[i][1:])  # last stack of the old episode
             assert not obs[i][:3].any() and obs[i][3].any()  # first stack of the new episode
+        # agent_pos of the finished episode's last step is in final_info, the new start at the top
+        assert infos["final_info"]["agent_pos"].shape == (2, 2)
+        assert infos["agent_pos"].tolist() == [[3, 4], [3, 4]]
     finally:
         envs.close()
 
