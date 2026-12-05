@@ -143,6 +143,9 @@ class MiniGridConfig:
     layout_seed: int = 0
     """seed of MiniGrid's layout generator, the same in every episode and env"""
 
+def make_config(**overrides) -> MiniGridConfig:
+    """MiniGridConfig with every override that is not None applied (as atari_env.make_config)."""
+    return MiniGridConfig(**{k: v for k, v in overrides.items() if v is not None})
 
 def describe(config: MiniGridConfig) -> str:
     return ", ".join(f"{k}={v}" for k, v in asdict(config).items())

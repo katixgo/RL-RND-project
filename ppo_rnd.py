@@ -128,9 +128,9 @@ class Args:
     """"async": one process per env; "sync": all envs in the main process (for debugging)"""
 
     # PORT: MiniGrid settings (see minigrid_env.py); used only for MiniGrid-* and RoomChain-v0 env ids
-    mg_sticky_prob: float = 0.25
-    """MiniGrid: probability of repeating the previously executed action (per agent step)"""
-    
+    mg_sticky_prob: Optional[float] = None
+    """MiniGrid: probability of repeating the previously executed action, per agent step (default 0.25)"""
+
     # PORT: checkpointing
     checkpoint_dir: str = "checkpoints"
     """checkpoints are saved to <checkpoint_dir>/<run_name>/latest.pt"""
@@ -227,6 +227,26 @@ def finished_games(infos: dict):
         yield i, stats
 
 
+# PORT: flags that only one environment family reads. Giving one for the other family is an
+# error, so that the logged settings always match what the run actually did.
+ATARI_ONLY_FLAGS = ("episodic_life", "max_episode_steps", "noop_max", "fire_reset", "stack_padding")
+MINIGRID_ONLY_FLAGS = ("mg_sticky_prob",)
+
+
+def check_env_flags(args: Args, is_minigrid: bool):
+    """Stop with an error if a flag of the other environment family was given."""
+    if is_minigrid:
+        given = [k for k in ATARI_ONLY_FLAGS if getattr(args, k) is not None]
+        if args.env_preset != "paper":  # has a default, so only a changed value is detectable
+            given.append("env_preset")
+    else:
+        given = [k for k in MINIGRID_ONLY_FLAGS if getattr(args, k) is not None]
+    if given:
+        flags = ", ".join("--" + k.replace("_", "-") for k in given)
+        family = "MiniGrid" if is_minigrid else "Atari"
+        raise SystemExit(f"error: {flags} has no effect for the {family} env {args.env_id!r}")
+
+
 # PORT: checkpointing -------------------------------------------------------------------------
 # Settings that may differ when resuming (they don't change the algorithm).
 RESUME_OVERRIDABLE = ("resume", "device", "cuda", "vector_mode", "checkpoint_dir", "checkpoint_every",
@@ -294,9 +314,11 @@ if __name__ == "__main__":
     checkpoint_path = os.path.join(args.checkpoint_dir, run_name, "latest.pt")
     # PORT: resolve the environment preset and overrides
     # MiniGrid env ids go to minigrid_env.py, all others to atari_env.py (same interface)
-    if minigrid_env.is_minigrid_env(args.env_id):
+    is_minigrid = minigrid_env.is_minigrid_env(args.env_id)
+    check_env_flags(args, is_minigrid)
+    if is_minigrid:
         env_lib = minigrid_env
-        env_config = minigrid_env.MiniGridConfig(sticky_prob=args.mg_sticky_prob)
+        env_config = minigrid_env.make_config(sticky_prob=args.mg_sticky_prob)
         env_label = "MiniGrid"
     else:
         env_lib = atari_env
