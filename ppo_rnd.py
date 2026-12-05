@@ -232,6 +232,10 @@ def finished_games(infos: dict):
         stats = {"r": float(ep["r"][i]), "l": int(ep["l"][i])}
         if "rooms" in ep:
             stats["rooms"] = ep["rooms"][i]
+        if "success" in ep:
+            stats["success"] = float(ep["success"][i])
+        if "unique_tiles" in ep:
+            stats["unique_tiles"] = int(ep["unique_tiles"][i])
         yield i, stats
 
 
