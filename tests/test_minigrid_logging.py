@@ -1,7 +1,8 @@
 """Tests for minigrid_logging.py. Run with: uv run pytest -q
 
-They cover the pairing of intrinsic rewards with cells, the Spearman correlation, and the
-statistics the logger collects.
+They cover the pairing of intrinsic rewards with cells, the Spearman correlation, the
+statistics the logger collects, and (one short training run) the wiring into ppo_rnd.py,
+including checkpoints and resuming.
 """
 
 import numpy as np
@@ -76,7 +77,8 @@ def test_spearman_known_values():
     assert spearman(a, -a) == pytest.approx(-1.0)
     # by hand: ranks (1, 2.5, 2.5, 4) and (1, 2, 3, 4), both with mean 2.5;
     # covariance 1.125, variances 1.125 and 1.25 -> correlation 1.125 / sqrt(1.125 * 1.25) = sqrt(0.9)
-    assert spearman(np.array([1.0, 2.0, 2.0, 3.0]), np.array([1.0, 2.0, 3.0, 4.0])) == pytest.approx(np.sqrt(0.9))
+    ties = spearman(np.array([1.0, 2.0, 2.0, 3.0]), np.array([1.0, 2.0, 3.0, 4.0]))
+    assert ties == pytest.approx(np.sqrt(0.9))
     assert np.isnan(spearman(np.array([1.0, 2.0]), np.array([2.0, 1.0])))  # too few values
     assert np.isnan(spearman(a, np.ones(5)))  # constant
 
@@ -146,3 +148,44 @@ def test_logger_correlation_and_state_round_trip(tmp_path):
     saved = np.load(tmp_path / "minigrid_cells_000007.npz")
     assert np.array_equal(saved["visits"], log.visits)
     assert np.array_equal(saved["mean_int_reward"], log.mean_int_reward(), equal_nan=True)
+
+
+# ---------------------------------------------------------------- wired into ppo_rnd.py
+def run_training(tmp_path, *extra):
+    """Short ppo_rnd.py run in tmp_path: 2 envs x 16 steps = 32 steps per iteration, 4 iterations."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[1] / "ppo_rnd.py"
+    cmd = [sys.executable, str(script), "--env-id", DOORKEY, "--num-envs", "2", "--num-steps", "16",
+           "--num-iterations-obs-norm-init", "1", "--total-timesteps", "128", "--vector-mode", "sync",
+           "--checkpoint-every", "1", "--checkpoint-dir", str(tmp_path / "ck"), *extra]
+    out = subprocess.run(cmd, cwd=tmp_path, capture_output=True, text=True, timeout=300)
+    assert out.returncode == 0, out.stderr
+    return out.stdout
+
+
+def test_training_run_logs_minigrid_stats_and_resumes(tmp_path):
+    import glob
+
+    import torch
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+    run_training(tmp_path, "--stop-after-iterations", "1")
+    (run_dir,) = glob.glob(str(tmp_path / "ck" / "*"))
+    first = np.load(f"{run_dir}/minigrid_cells_000001.npz")
+    assert first["visits"].sum() == 32  # every training step counted once (2 envs x 16 steps)
+
+    run_training(tmp_path, "--resume", run_dir)  # iterations 2 to 4, counts continue
+    last = np.load(f"{run_dir}/minigrid_cells_000004.npz")
+    assert last["visits"].sum() == 4 * 32
+    assert (last["visits"] >= first["visits"]).all()
+    state = torch.load(f"{run_dir}/latest.pt", weights_only=False)["minigrid"]
+    assert np.array_equal(state["visits"], last["visits"])
+
+    (tb_dir,) = glob.glob(str(tmp_path / "runs" / "*"))
+    acc = EventAccumulator(tb_dir)
+    acc.Reload()
+    tags = set(acc.Tags()["scalars"])
+    assert {"minigrid/cells_visited_share", "minigrid/rooms_visited", "minigrid/bonus_count_spearman"} <= tags

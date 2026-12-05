@@ -21,6 +21,7 @@ from torch.utils.tensorboard import SummaryWriter
 
 import atari_env
 import minigrid_env
+from minigrid_logging import MiniGridLogger  # PORT: MiniGrid statistics
 # PORT: the RND parts (and layer_init) live in rnd.py, so that other algorithms can use them too
 from rnd import (
     ObsNormalizer,
@@ -370,6 +371,9 @@ if __name__ == "__main__":
     envs = env_lib.make_vector_env(args.env_id, args.num_envs, args.seed, env_config, args.vector_mode)
     assert isinstance(envs.single_action_space, gym.spaces.Discrete), "only discrete action space is supported"
 
+    # PORT: MiniGrid statistics (visit counts, intrinsic reward per cell, ...); None for Atari
+    mg_logger = MiniGridLogger(args.env_id, env_config) if is_minigrid else None
+
     agent = Agent(envs).to(device)
     rnd_model = RNDModel(4, envs.single_action_space.n).to(device)
     combined_parameters = list(agent.parameters()) + list(rnd_model.predictor.parameters())
@@ -409,6 +413,8 @@ if __name__ == "__main__":
         discounted_reward.rewems = checkpoint["reward_filter"]
         avg_returns.extend(checkpoint["avg_returns"])
         all_rooms.update(checkpoint["all_rooms"])
+        if mg_logger is not None and checkpoint.get("minigrid") is not None:
+            mg_logger.load_state(checkpoint["minigrid"])
         global_step = checkpoint["global_step"]
         start_update = checkpoint["update"] + 1
     start_global_step = global_step
@@ -474,6 +480,10 @@ if __name__ == "__main__":
             with torch.no_grad():  # PORT: no_grad (the original kept only `.data` of the result)
                 rnd_next_obs = normalize_obs(torch.from_numpy(last_frames_for_rnd(next_obs_np, infos)).to(device))
                 curiosity_rewards[step] = intrinsic_reward(rnd_model, rnd_next_obs)  # PORT: moved to rnd.py
+            if mg_logger is not None:
+                # PORT: raw intrinsic rewards (normalised only after the rollout), paired with the
+                # cells of the frames RND just scored
+                mg_logger.on_step(infos, curiosity_rewards[step].cpu().numpy(), writer, global_step)
             # PORT: log when a full game ends (game over or step cap); the original logged at
             # game over only (`done and lives == 0`). Returns are unclipped full-game scores.
             for idx, ep in finished_games(infos):
@@ -628,6 +638,8 @@ if __name__ == "__main__":
         sps = int((global_step - start_global_step) / (time.time() - start_time))
         print("SPS:", sps)
         writer.add_scalar("charts/SPS", sps, global_step)
+        if mg_logger is not None:
+            mg_logger.log_iteration(writer, global_step)  # PORT: MiniGrid statistics
 
         # PORT: checkpointing
         stop = args.stop_after_iterations is not None and update - start_update + 1 >= args.stop_after_iterations
@@ -649,8 +661,11 @@ if __name__ == "__main__":
                     "all_rooms": sorted(all_rooms),
                     "rng": rng_states(device),
                     "wandb_id": wandb.run.id if args.track else None,
+                    "minigrid": mg_logger.state() if mg_logger is not None else None,
                 },
             )
+            if mg_logger is not None:
+                mg_logger.save_arrays(os.path.dirname(checkpoint_path), update)
             print(f"checkpoint saved: {checkpoint_path} (iteration {update})")
         if stop:
             print(f"stopping after {args.stop_after_iterations} iterations; resume with --resume {checkpoint_path}")
