@@ -130,6 +130,14 @@ class Args:
     # PORT: MiniGrid settings (see minigrid_env.py); used only for MiniGrid-* and RoomChain-v0 env ids
     mg_sticky_prob: float = 0.25
     """MiniGrid: probability of repeating the previously executed action (per agent step)"""
+    mg_noise_type: Literal["none", "white", "static", "patch"] = "none"
+    """MiniGrid: passive observation noise type"""
+    mg_noise_prob: float = 0.05
+    """MiniGrid: pixel corruption probability for white/static noise"""
+    mg_patch_size: int = 16
+    """MiniGrid: square patch size in pixels for patch noise"""
+    mg_intermediate_rewards: bool = False
+    """MiniGrid: if toggled, +0.5 key (once), +0.5 door (once), +1.0 goal, -1.0 hazard"""
     
     # PORT: checkpointing
     checkpoint_dir: str = "checkpoints"
@@ -296,7 +304,13 @@ if __name__ == "__main__":
     # MiniGrid env ids go to minigrid_env.py, all others to atari_env.py (same interface)
     if minigrid_env.is_minigrid_env(args.env_id):
         env_lib = minigrid_env
-        env_config = minigrid_env.MiniGridConfig(sticky_prob=args.mg_sticky_prob)
+        env_config = minigrid_env.MiniGridConfig(
+            sticky_prob=args.mg_sticky_prob,
+            noise_type=args.mg_noise_type,
+            noise_prob=args.mg_noise_prob,
+            patch_size=args.mg_patch_size,
+            intermediate_rewards=args.mg_intermediate_rewards,
+        )
         env_label = "MiniGrid"
     else:
         env_lib = atari_env
@@ -463,6 +477,10 @@ if __name__ == "__main__":
                     msg = f", rooms={list(ep['rooms'])}"
                     writer.add_scalar("charts/episode_rooms", len(ep["rooms"]), global_step)
                     writer.add_scalar("charts/total_rooms", len(all_rooms), global_step)
+                if "success" in ep:
+                    writer.add_scalar("charts/goal_success", ep["success"], global_step)
+                if "unique_tiles" in ep:
+                    writer.add_scalar("charts/unique_tiles", ep["unique_tiles"], global_step)
                 print(
                     f"global_step={global_step}, episodic_return={ep['r']}, curiosity_reward={np.mean(curiosity_rewards[step].cpu().numpy())}{msg}"
                 )
