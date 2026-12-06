@@ -28,8 +28,8 @@ from rnd import (
     RewardForwardFilter,
     RNDModel,
     RunningMeanStd,
+    frames_for_rnd,
     intrinsic_reward,
-    last_frames_for_rnd,
     layer_init,
     load_rms_state,
     predictor_loss,
@@ -101,7 +101,19 @@ class Args:
     update_proportion: float = 0.25
     """proportion of exp used for predictor update"""
     rnd_train_on_scored: bool = False
-    """PORT: train the RND predictor on the frames the intrinsic reward scored (every step's real next frame, including the last frame of an episode), as in the paper's Algorithm 1, instead of the rollout observations (default, as the reference). See README, differences."""
+    """PORT: train the RND predictor on the frames the intrinsic reward scored, as the original code does, instead of the rollout observations (default, as the reference). Which frame is scored at an episode end is set by --rnd-score-reset-frame. See README, differences."""
+    rnd_score_reset_frame: bool = False
+    """PORT: at an episode end, compute the intrinsic reward on the first frame of the new episode, as the original code does, instead of the last frame of the finished episode (default, as the reference). See README, differences."""
+    rnd_leaky_slope: float = 0.01
+    """PORT: slope of the LeakyReLUs in the RND networks for negative inputs. 0.01 (default) is PyTorch's default, as the reference; the original code uses TensorFlow's default 0.2."""
+    original_actor_head: bool = False
+    """PORT: actor head of the original code: hidden + relu(linear(hidden), init scale 0.1), then one linear layer (init scale 0.01), the same layout as the critic. Default: the reference's head (two layers, both init scale 0.01, no skip connection)."""
+    original_code: bool = False
+    """PORT: the report configuration. Turns on everything that follows the original code and is off by default: --rnd-score-reset-frame, --rnd-train-on-scored, --original-actor-head and --rnd-leaky-slope 0.2."""
+    drop_int_value_loss: bool = False
+    """PORT: leave the intrinsic value loss out of the total loss, for a PPO baseline whose shared layers learn from the extrinsic reward only. Only with --int-coef 0. Default off: with --int-coef 0 the intrinsic value head is still trained, as in the original code."""
+    debug_dump_dir: Optional[str] = None
+    """PORT: for tests: save each rollout's observations, dones, scored frames and predictor training frames to <dir>/rollout_<iteration>.npz. No effect on training."""
     int_coef: float = 1.0
     """coefficient of intrinsic reward (PORT: help text fixed, swapped with ext_coef in the original)"""
     ext_coef: float = 2.0
@@ -165,8 +177,11 @@ class Args:
 
 # ALGO LOGIC: initialize agent here:
 class Agent(nn.Module):
-    def __init__(self, envs):
+    # PORT: original_actor_head selects the actor head (see Args.original_actor_head). With False
+    # (default) the layers, their order and their initialization are those of the reference.
+    def __init__(self, envs, original_actor_head: bool = False):
         super().__init__()
+        self.original_actor_head = original_actor_head
         self.network = nn.Sequential(
             layer_init(nn.Conv2d(4, 32, 8, stride=4)),
             nn.ReLU(),
@@ -181,18 +196,30 @@ class Agent(nn.Module):
             nn.ReLU(),
         )
         self.extra_layer = nn.Sequential(layer_init(nn.Linear(448, 448), std=0.1), nn.ReLU())
-        self.actor = nn.Sequential(
-            layer_init(nn.Linear(448, 448), std=0.01),
-            nn.ReLU(),
-            layer_init(nn.Linear(448, envs.single_action_space.n), std=0.01),
-        )
+        if original_actor_head:
+            # PORT: as the original code: logits = linear(hidden + relu(linear(hidden))), the
+            # same layout as the critic below (extra_layer, then critic_ext / critic_int).
+            self.actor_extra = nn.Sequential(layer_init(nn.Linear(448, 448), std=0.1), nn.ReLU())
+            self.actor = layer_init(nn.Linear(448, envs.single_action_space.n), std=0.01)
+        else:
+            self.actor = nn.Sequential(
+                layer_init(nn.Linear(448, 448), std=0.01),
+                nn.ReLU(),
+                layer_init(nn.Linear(448, envs.single_action_space.n), std=0.01),
+            )
         self.critic_ext = layer_init(nn.Linear(448, 1), std=0.01)
         self.critic_int = layer_init(nn.Linear(448, 1), std=0.01)
+
+    def actor_logits(self, hidden):
+        """PORT: the action logits from the output of `network`, for either actor head."""
+        if self.original_actor_head:
+            return self.actor(hidden + self.actor_extra(hidden))
+        return self.actor(hidden)
 
     # PORT: x may be uint8; `x / 255.0` gives the same float32 values as for a float32 input.
     def get_action_and_value(self, x, action=None):
         hidden = self.network(x / 255.0)
-        logits = self.actor(hidden)
+        logits = self.actor_logits(hidden)
         probs = Categorical(logits=logits)
         features = self.extra_layer(hidden)
         if action is None:
@@ -264,6 +291,37 @@ def check_env_flags(args: Args, is_minigrid: bool):
         raise SystemExit(f"error: {flags} has no effect for the {family} env {args.env_id!r}")
 
 
+# PORT: what --original-code turns on (the report configuration): every setting that follows
+# the original code and is off by default.
+ORIGINAL_CODE_SETTINGS = {
+    "rnd_score_reset_frame": True,
+    "rnd_train_on_scored": True,
+    "original_actor_head": True,
+    "rnd_leaky_slope": 0.2,
+}
+
+
+def resolve_flags(args: Args):
+    """PORT: apply --original-code and refuse flag combinations that make no sense.
+
+    Afterwards `args` holds the values the run really uses, so the logged hyperparameters and
+    the checkpoint show them.
+    """
+    if args.original_code:
+        if args.rnd_leaky_slope not in (Args.rnd_leaky_slope, ORIGINAL_CODE_SETTINGS["rnd_leaky_slope"]):
+            raise SystemExit(
+                f"error: --original-code sets --rnd-leaky-slope {ORIGINAL_CODE_SETTINGS['rnd_leaky_slope']}, "
+                f"but {args.rnd_leaky_slope} was given"
+            )
+        for key, value in ORIGINAL_CODE_SETTINGS.items():
+            setattr(args, key, value)
+    if args.drop_int_value_loss and args.int_coef != 0:
+        raise SystemExit(
+            "error: --drop-int-value-loss needs --int-coef 0 (with an intrinsic reward, the "
+            "intrinsic advantages come from the intrinsic value head, so it must be trained)"
+        )
+
+
 # PORT: checkpointing -------------------------------------------------------------------------
 # Settings that may differ when resuming (they don't change the algorithm).
 RESUME_OVERRIDABLE = ("resume", "device", "cuda", "vector_mode", "checkpoint_dir", "checkpoint_every",
@@ -324,6 +382,7 @@ if __name__ == "__main__":
         run_name = checkpoint["run_name"]
         print(f"resuming {run_name} from {checkpoint_path} (iteration {checkpoint['update']}, global_step {checkpoint['global_step']})")
     else:
+        resolve_flags(args)  # PORT: --original-code and flag checks
         args.batch_size = int(args.num_envs * args.num_steps)
         args.minibatch_size = int(args.batch_size // args.num_minibatches)
         args.num_iterations = args.total_timesteps // args.batch_size
@@ -395,10 +454,14 @@ if __name__ == "__main__":
     assert isinstance(envs.single_action_space, gym.spaces.Discrete), "only discrete action space is supported"
 
     # PORT: MiniGrid statistics (visit counts, intrinsic reward per cell, ...); None for Atari
-    mg_logger = MiniGridLogger(args.env_id, env_config, args.mg_bonus_window) if is_minigrid else None
+    mg_logger = (
+        MiniGridLogger(args.env_id, env_config, args.mg_bonus_window, args.rnd_score_reset_frame)
+        if is_minigrid else None
+    )
 
-    agent = Agent(envs).to(device)
-    rnd_model = RNDModel(4, envs.single_action_space.n).to(device)
+    # PORT: actor head and leaky slope are options; the defaults build the reference's networks
+    agent = Agent(envs, args.original_actor_head).to(device)
+    rnd_model = RNDModel(4, envs.single_action_space.n, args.rnd_leaky_slope).to(device)
     combined_parameters = list(agent.parameters()) + list(rnd_model.predictor.parameters())
     optimizer = optim.Adam(
         combined_parameters,
@@ -418,10 +481,13 @@ if __name__ == "__main__":
     rewards = torch.zeros((args.num_steps, args.num_envs)).to(device)
     curiosity_rewards = torch.zeros((args.num_steps, args.num_envs)).to(device)
     # PORT: the frames RND scored (newest frame only, uint8); kept only for --rnd-train-on-scored
+    # (and for the test dump)
     scored_frames = (
         torch.zeros((args.num_steps, args.num_envs, 84, 84), dtype=torch.uint8).to(device)
-        if args.rnd_train_on_scored else None
+        if args.rnd_train_on_scored or args.debug_dump_dir else None
     )
+    # PORT: for the test dump only: the cell the MiniGrid logger paired with each scored frame
+    dump_cells = np.zeros((args.num_steps, args.num_envs, 2), dtype=np.int64) if args.debug_dump_dir else None
     dones = torch.zeros((args.num_steps, args.num_envs)).to(device)
     ext_values = torch.zeros((args.num_steps, args.num_envs)).to(device)
     int_values = torch.zeros((args.num_steps, args.num_envs)).to(device)
@@ -506,7 +572,10 @@ if __name__ == "__main__":
             rewards[step] = torch.tensor(reward).to(device).view(-1)
             next_obs, next_done = torch.from_numpy(next_obs_np).to(device), torch.Tensor(done).to(device)
             with torch.no_grad():  # PORT: no_grad (the original kept only `.data` of the result)
-                scored = torch.from_numpy(last_frames_for_rnd(next_obs_np, infos)).to(device)
+                # PORT: the frame RND scores: each env's real next frame; at an episode end the
+                # last frame of the old episode (default) or, with --rnd-score-reset-frame, the
+                # first frame of the new one (see rnd.frames_for_rnd)
+                scored = torch.from_numpy(frames_for_rnd(next_obs_np, infos, args.rnd_score_reset_frame)).to(device)
                 rnd_next_obs = normalize_obs(scored)
                 curiosity_rewards[step] = intrinsic_reward(rnd_model, rnd_next_obs)  # PORT: moved to rnd.py
                 if scored_frames is not None:
@@ -514,7 +583,9 @@ if __name__ == "__main__":
             if mg_logger is not None:
                 # PORT: raw intrinsic rewards (normalised only after the rollout), paired with the
                 # cells of the frames RND just scored
-                mg_logger.on_step(infos, curiosity_rewards[step].cpu().numpy(), writer, global_step)
+                cells = mg_logger.on_step(infos, curiosity_rewards[step].cpu().numpy(), writer, global_step)
+                if dump_cells is not None:
+                    dump_cells[step] = cells
             # PORT: log when a full game ends (game over or step cap); the original logged at
             # game over only (`done and lives == 0`). Returns are unclipped full-game scores.
             for idx, ep in finished_games(infos):
@@ -594,9 +665,23 @@ if __name__ == "__main__":
         # PORT: the RND input is normalized per minibatch below (same statistics, same values)
         # instead of once for the whole batch, to save GPU memory.
         # PORT: frames the predictor trains on. Default (as the reference): the newest frame of each
-        # rollout observation. --rnd-train-on-scored: the frames scored in the rollout; they differ
-        # only at episode ends, where the scored last frame is not a rollout observation.
-        b_rnd_frames = scored_frames.reshape(-1, 84, 84) if scored_frames is not None else b_obs[:, 3]
+        # rollout observation. --rnd-train-on-scored: the frames scored in the rollout, as the
+        # original code. Without --rnd-score-reset-frame the two sets differ at episode ends, where
+        # the scored last frame is not a rollout observation; with it, the scored frames are the
+        # rollout observations shifted by one step.
+        b_rnd_frames = scored_frames.reshape(-1, 84, 84) if args.rnd_train_on_scored else b_obs[:, 3]
+        if args.debug_dump_dir:  # PORT: for tests, no effect on training
+            os.makedirs(args.debug_dump_dir, exist_ok=True)
+            np.savez(
+                os.path.join(args.debug_dump_dir, f"rollout_{update:06d}.npz"),
+                obs_newest=obs[:, :, 3].cpu().numpy(),  # newest frame of each rollout observation
+                dones=dones.cpu().numpy(),  # 1 = the observation starts a new episode
+                next_obs_newest=next_obs[:, 3].cpu().numpy(),  # the observation after the rollout
+                next_done=next_done.cpu().numpy(),
+                scored=scored_frames.cpu().numpy(),
+                trained=b_rnd_frames.reshape(args.num_steps, args.num_envs, 84, 84).cpu().numpy(),
+                scored_cells=dump_cells,
+            )
 
         clipfracs = []
         for epoch in range(args.update_epochs):
@@ -644,7 +729,8 @@ if __name__ == "__main__":
                     ext_v_loss = 0.5 * ((new_ext_values - b_ext_returns[mb_inds]) ** 2).mean()
 
                 int_v_loss = 0.5 * ((new_int_values - b_int_returns[mb_inds]) ** 2).mean()
-                v_loss = ext_v_loss + int_v_loss
+                # PORT: --drop-int-value-loss (only with --int-coef 0) leaves the intrinsic part out
+                v_loss = ext_v_loss if args.drop_int_value_loss else ext_v_loss + int_v_loss
                 entropy_loss = entropy.mean()
                 loss = pg_loss - args.ent_coef * entropy_loss + v_loss * args.vf_coef + forward_loss
 

@@ -167,22 +167,76 @@ tracks its statistics.
 Because this is part of RND itself, the default follows the paper. Use
 `--int-reward-norm cleanrl` to reproduce the reference script, e.g. for verification.
 
-Further differences between CleanRL and the original code. These are documented only and
-**not** switchable:
+### Report configuration (`--original-code`)
 
-- **Minibatches:** CleanRL shuffles all transitions. The original splits by environment
-  (whole trajectories) without shuffling.
-- **Discount factors and scale:** CleanRL uses γ_ext = 0.999 and γ_int = 0.99. The original
-  code defaults to 0.99 for both, while the paper reports 0.999 for extrinsic rewards. CleanRL
-  also uses a predictor-update proportion of 0.25 and 128 envs; the code defaults are 1.0 and 32.
-- **Policy network:** CleanRL's third conv layer has kernel size 3, the original's has 4. The
-  original actor has a residual extra layer like the critic.
-- **RND predictor training:** CleanRL trains the predictor on the rollout observations
-  `obs[t]`. The original trains it on the next observations.
-- **Intrinsic reward scale:** CleanRL uses the sum of squared errors / 2, the original the mean.
-  The scale is removed by the reward normalization.
-- **Recurrent policy:** the paper's headline results use a recurrent (GRU) policy. We use the
-  CNN policy only (known, accepted deviation).
+**All runs for the report use `--original-code`.** It turns on the four settings that follow
+the original code and are off by default (off = as the CleanRL reference):
+
+| Flag | Off (default, as CleanRL) | On (as the original code) |
+|---|---|---|
+| `--rnd-score-reset-frame` | at an episode end, the intrinsic reward is computed on the last frame of the finished episode | on the first frame of the new episode; RND never sees an episode's last frame |
+| `--rnd-train-on-scored` | the predictor trains on the rollout observations | the predictor trains on the frames that were scored |
+| `--original-actor-head` | two layers, both with init scale 0.01, no skip connection | `hidden + relu(linear(hidden))` with init scale 0.1, then one linear layer (0.01): the critic's layout |
+| `--rnd-leaky-slope 0.2` | slope 0.01 in the RND networks (PyTorch's default) | slope 0.2 (TensorFlow's default) |
+
+Each flag can also be given on its own. With `--original-code`, the frames RND scores in a
+rollout are the rollout observations shifted by one step, and the predictor trains on exactly
+these frames (`tests/test_rnd_scored_frames.py`).
+
+Full commands. We run 32 envs, and `--update-proportion 1.0` belongs to 32 envs (see below):
+
+```bash
+# Atari: RND, then the PPO baseline
+uv run python ppo_rnd.py --env-id MontezumaRevenge-v5 --num-envs 32 --update-proportion 1.0 \
+    --original-code --seed 1 --exp-name report_rnd
+uv run python ppo_rnd.py --env-id MontezumaRevenge-v5 --num-envs 32 --update-proportion 1.0 \
+    --original-code --int-coef 0 --seed 1 --exp-name report_ppo
+
+# Grid world (RoomChain with 2 rooms, no sticky actions): RND, then the PPO baseline
+uv run python ppo_rnd.py --env-id RoomChain-v0 --mg-num-rooms 2 --num-envs 32 --vector-mode sync \
+    --update-proportion 1.0 --original-code --mg-sticky-prob 0 --seed 1 --exp-name report_chain_n2_rnd
+uv run python ppo_rnd.py --env-id RoomChain-v0 --mg-num-rooms 2 --num-envs 32 --vector-mode sync \
+    --update-proportion 1.0 --original-code --mg-sticky-prob 0 --int-coef 0 --seed 1 --exp-name report_chain_n2_ppo
+```
+
+**`--update-proportion` is not adjusted automatically.** It is the share of each batch the
+predictor trains on. The paper's rule is 32 / num_envs: 0.25 for 128 envs (the two defaults),
+1.0 for 32 envs. `--num-envs 32` alone keeps 0.25, and the predictor then learns from a
+quarter of each batch.
+
+**The PPO baseline is `--int-coef 0`.** It removes the intrinsic reward from the advantages.
+The intrinsic reward is still computed, and the intrinsic value head is still trained on it,
+as in the original code with `int_coeff=0`. In games with rare rewards the baseline's shared
+layers therefore learn mostly from the intrinsic value loss. `--drop-int-value-loss` (only
+with `--int-coef 0`, default off) leaves that loss out, for a baseline that learns from the
+extrinsic reward only.
+
+### Differences from the original code
+
+From a line-by-line comparison with the original code (commit `f75c0f1`) and the paper's
+Algorithm 1 and Appendix A. The measurements are in `experiment_log.md` (2026-12-06, audit).
+"Flag" restores the original's behaviour; "none" means documented only.
+
+| Item | Original code | Port (default) | Flag |
+|---|---|---|---|
+| Frame scored at an episode end | the first frame of the new episode (its vector env replaces the last observation with the reset observation) | the last frame of the finished episode | `--rnd-score-reset-frame` |
+| Predictor training frames | the scored frames | the rollout observations. Together with the row above, an episode's last frame is then scored but never trained on (section 4, point 3) | `--rnd-train-on-scored` |
+| Leaky-ReLU slope in the RND networks | 0.2 | 0.01. At initialisation the target's features vary 20% less between frames | `--rnd-leaky-slope 0.2` |
+| Actor head | `hidden + relu(linear(hidden))`, init scale 0.1, then one linear layer, 0.01 | two layers, both 0.01, no skip connection. At initialisation the logits are about 140 times smaller, and so is the policy's gradient into the shared layers: the policy starts more slowly | `--original-actor-head` |
+| Observation statistics | rollout observations; every scored frame enters them one rollout later | rollout observations. With the default scoring rule the last frames of episodes never enter them (DoorKey: the goal cell's pixels have variance 1e-6, so that patch always reaches RND clipped at ±5) | as the original with `--rnd-score-reset-frame` |
+| PPO baseline | `int_coeff=0` keeps the intrinsic value loss | the same with `--int-coef 0` (see above) | none needed; `--drop-int-value-loss` is our addition |
+| Third convolution of the policy | 4×4 | 3×3, as in Mnih et al. (2015), which the paper names as its encoder | none |
+| Minibatches | 4 fixed groups of envs (whole trajectories), same order every epoch | all transitions shuffled anew every epoch; same size and number of steps | none |
+| Grayscale | maximum of two RGB frames, then OpenCV grayscale | ALE grayscale per frame, then maximum. 0.01–0.5% of the pixels differ (most in Private Eye), on average by at most 0.024 gray levels | none |
+| Intrinsic reward scale | mean of the squared errors | sum / 2, i.e. 256 times larger. Removed by the reward normalization; logged raw values are on this scale | none |
+| Discounts, envs, predictor share | code defaults γ_ext = γ_int = 0.99, 32 envs, share 1.0 | the paper's values (Table 5): γ_ext 0.999, γ_int 0.99, 128 envs, share 0.25 | `--gamma`, `--int-gamma`, `--num-envs`, `--update-proportion` |
+| Policy | recurrent (GRU) by default; the paper's Table 1 and Fig. 7 are recurrent, Fig. 9 is the CNN | CNN only. Compare our results with the paper's Fig. 9 | none |
+| Start of training | all envs are reset after the random warm-up | no reset: see section 4, point 9 | none |
+| Sticky actions | per emulator frame, previous action forgotten at a reset | Atari: the same (done by ALE). MiniGrid: per agent step, no repeat on the first step | none |
+
+The same in both (checked): the intrinsic-reward normalization (`paper` mode), the returns
+and advantages of both streams (intrinsic: no episode ends; extrinsic: cut at every episode
+end, step cap included), the loss, the optimizer settings and the `paper` environment preset.
 
 ### Settings for small hardware
 
@@ -223,8 +277,21 @@ uv run python ppo_rnd.py --stop-after-iterations 500 ...              # save and
 
 When resuming, all settings come from the checkpoint. Only `--device`, `--vector-mode` and the
 checkpoint options can change. TensorBoard logging continues in the same `runs/<run_name>/`
-directory, and with `--track` in the same W&B run. The emulator state is not saved: after a
-resume all games start from the beginning.
+directory, and with `--track` in the same W&B run.
+
+**What a resume restores, and what it doesn't.** Restored exactly: the policy, the RND
+predictor and target, the optimizer, the observation and reward statistics, the reward filter,
+the random-number generators, the counters and the MiniGrid statistics. **Not restored: the
+state of the games.** At a resume every env starts a new episode (with seeds derived from the
+iteration, so the first episodes are not replayed), and there is no new warm-up. This means:
+
+- A run of 2k iterations is not identical to k iterations plus a resumed k.
+- Right after a resume all envs are at the start of an episode at the same time. For up to one
+  episode (Atari: at most 4500 steps = 35 rollouts) the batches hold only early-game states.
+- The episodes that were running at the checkpoint are lost: they are never logged.
+- The intrinsic return is not cut: it has no episode ends, and the reward filter continues.
+
+So resume as rarely as possible, and write down at which iteration a run was resumed.
 
 Only load checkpoints you created yourself (`torch.load` with `weights_only=False`).
 
@@ -248,20 +315,34 @@ results stay comparable with each other, and `--update-proportion 1.0`. The latt
 RND paper's rule for the predictor's share of each batch, 32 / num_envs: with 128 envs it is
 0.25 (the default), with 32 envs 1.0.
 
-All grid-world runs also use **`--rnd-train-on-scored`**, so the predictor trains on the last
-frame of every episode too (see section 4, point 3). Runs without it (`sanity_rnd_det`,
-`sanity_ppo_det`) are "before the fix" and count only as evidence for that bug.
+All grid-world runs for the report also use **`--original-code`** (see "Report
+configuration"). Earlier grid-world runs fall into two groups, and neither counts as a result:
 
-Atari: the runs on commit `8b26e1d` (32 envs) are pilots, before the fix. The runs for the
-report use `--rnd-train-on-scored` as well. With the flag off, the current code trains exactly
-as `8b26e1d` (checked with `same_scalars.py`, see experiment_log.md).
+- without `--rnd-train-on-scored` (`sanity_rnd_det`, `sanity_ppo_det`): "before the fix", the
+  last frame of an episode was scored but never trained on (section 4, point 3);
+- with `--rnd-train-on-scored` only (`sanity_rnd_det_fix`, `pilot_chain_*`): the last frame of
+  an episode is scored and trained on. The original code never shows RND that frame.
+
+Atari: the runs on commit `8b26e1d` (32 envs) are pilots, before the fix. With all new flags
+off, the code is meant to train exactly as `8b26e1d`. `same_scalars.py` checks this; see
+experiment_log.md for the last check.
 
 #### MiniGrid statistics (`minigrid/...`, MiniGrid env ids only; see `minigrid_logging.py`)
 
 A *cell* is the agent's position (x, y). Each intrinsic reward is counted at the cell of the
-frame RND scored (at an episode end: the last cell of the old episode). Only training steps
-count, not the random steps of the observation-normalisation phase, so the visit counts add up
-to `global_step`. Intrinsic rewards are *raw* (before the division by their running std).
+frame RND scored, so n(s) counts scored frames. At an episode end that cell depends on the
+scoring rule:
+
+- default: the last cell of the finished episode (the goal, after a success);
+- `--rnd-score-reset-frame` (also in `--original-code`): the start cell of the new episode. A
+  cell that only ever ends an episode, like the goal, then has n = 0 and no bonus, because RND
+  never sees its frame. It is left out of the bonus-vs-visits statistics.
+
+Where the agent really went is tracked separately, so `cells_visited_share`, `rooms_visited`
+and the per-episode values are the same under both rules. Only training steps count, not the
+random steps of the observation-normalisation phase, so the visit counts add up to
+`global_step`. Intrinsic rewards are *raw* (before the division by their running std). The
+first logged episode of each env also contains its warm-up steps (section 4, point 9).
 
 | Tag | Meaning |
 |---|---|
@@ -280,7 +361,8 @@ Why two versions: early in training every frame gets a high bonus, so the whole-
 depends on *when* a cell was visited; the windowed mean shows the bonus as it is now.
 
 With each checkpoint, `checkpoints/<run_name>/minigrid_cells_<iteration>.npz` stores the
-arrays (indexed `[x, y]`): `visits` (cumulative n), `mean_int_reward` (whole run),
+arrays (indexed `[x, y]`): `visits` (cumulative n), `reached` (cells an action led to),
+`mean_int_reward` (whole run),
 `window_visits` and `window_mean_int_reward` (last K iterations), `bonus_window` (K), and
 `rooms` (room number per cell, 0 = wall). Unvisited cells have `nan` as mean reward.
 
@@ -377,21 +459,29 @@ With `--env-preset cleanrl --int-reward-norm cleanrl --anneal-lr --max-grad-norm
    **same-step autoreset**: the step that ends an episode already returns the new episode's
    first observation. This keeps CleanRL's `dones[t+1]` bookkeeping exactly right, and no
    transition crosses an episode boundary.
-3. **Intrinsic reward at an episode end** is computed from the real last observation
-   (`final_obs`), as the reference effectively does. *Deviation from the original RND code*,
-   which used the first observation of the new episode there.
-   **Known side effect (port bug, fixed behind a flag):** the predictor trains on the rollout
+3. **Intrinsic reward at an episode end** is by default computed from the real last
+   observation (`final_obs`), as the reference effectively does. *Deviation from the original
+   RND code*, which uses the first observation of the new episode there;
+   `--rnd-score-reset-frame` does the same.
+   **Known side effect of the default (port bug):** the predictor trains on the rollout
    observations (`b_obs`). With same-step autoreset (point 2) the last frame of an episode is
    scored but is never a rollout observation, so the predictor never trains on it and its bonus
    never falls. This holds for terminated and truncated episodes, in MiniGrid and in Atari.
    It matters where the last frame looks like no other frame: in DoorKey the frame with the
    agent on the goal kept a mean bonus of 70–81 over 3,115 visits while other cells fell to
-   about 0.1. The reference doesn't have this: envpool's extra reset step stores the last frame
-   as a rollout observation. `--rnd-train-on-scored` trains the predictor on the scored frames
-   (each step's real next frame, including last frames), as in the paper's Algorithm 1. It
-   changes only the predictor's training frames; observation statistics still come from the
-   rollout observations. Default off, so earlier runs (Atari on 8b26e1d included) are reproduced
-   exactly.
+   about 0.1, and that bonus alone made the agent reach the goal (with the predictor trained on
+   the last frames: 6 successes instead of 3,115, see experiment_log.md). In Atari the last
+   frame at game over mostly repeats an earlier frame (random play, see experiment_log.md).
+   The reference doesn't have this: envpool's extra reset step stores the last frame as a
+   rollout observation. Two flags, both default off so that earlier runs (Atari on 8b26e1d
+   included) are reproduced exactly:
+   - `--rnd-train-on-scored` trains the predictor on the scored frames instead. It changes only
+     the predictor's training frames; observation statistics still come from the rollout
+     observations.
+   - `--rnd-score-reset-frame` scores the new episode's first frame, so last frames are neither
+     scored nor trained on, as in the original code.
+
+   The report runs use both (`--original-code`).
 4. **Logging:** returns are unclipped full-game scores logged at game over *or* step cap. The
    reference logs only at game over, and its return counter is not reset at the step cap.
    Lengths count agent steps only. Room scalars were added.
@@ -400,15 +490,23 @@ With `--env-preset cleanrl --int-reward-norm cleanrl --anneal-lr --max-grad-norm
    once for the whole batch (same statistics, same values).
 6. **Numerics:** `RunningMeanStd` is our own copy of gym's (same float64 algorithm). On
    Apple MPS the RND input normalization runs in float32, because MPS has no float64.
-7. New flags: `--adam-eps` (was hard-coded 1e-5), and with no effect on training
-   `--device`, env overrides and checkpoint flags. `--cuda` and `--capture-video` are kept for compatibility
+7. New flags: `--adam-eps` (was hard-coded 1e-5); the flags that follow the original code,
+   all default off (`--rnd-score-reset-frame`, `--rnd-train-on-scored`,
+   `--original-actor-head`, `--rnd-leaky-slope`, and `--original-code` for all four);
+   `--drop-int-value-loss`; and with no effect on training `--device`, env overrides,
+   checkpoint flags and `--debug-dump-dir` (saves each rollout's frames for the tests). `--cuda` and `--capture-video` are kept for compatibility
    (`--capture-video` is unused, as in the original). The help texts of `--int-coef` and
    `--ext-coef` were swapped in the original and are fixed (the values are unchanged).
 8. **Resume:** see "Checkpoints". After a resume the games restart, with seeds derived from
    the iteration.
-9. Kept as in the original: after the random-agent warm-up for the observation statistics,
-   the first rollout starts from the observation returned by `reset()`, not from the
-   warm-up's last observation.
+9. **Stale first observation**, kept as in the reference (the original RND code instead
+   resets all envs after the warm-up). The random-agent warm-up for the observation statistics
+   steps the envs 128 × 50 times, but the first rollout starts from the observation that
+   `reset()` returned before the warm-up. So the very first action of each env is chosen for
+   an observation the env is no longer in: one wrong transition per env in the whole run.
+   The envs also keep the episode they are in, so the first logged episode of each env
+   includes warm-up steps (its length, and in MiniGrid its cells and furthest room). After a
+   resume there is no warm-up and no stale observation.
 10. **Code layout:** the RND parts (`RNDModel`, `ObsNormalizer`, `RunningMeanStd`,
     `RewardForwardFilter`, `update_int_reward_rms`, `layer_init` and helpers) are in `rnd.py`,
     unchanged. The intrinsic-reward computation and the predictor loss were inline in the
@@ -416,7 +514,7 @@ With `--env-preset cleanrl --int-reward-norm cleanrl --anneal-lr --max-grad-norm
     with the same operations. A short run gave bit-identical logged values and checkpoints
     before and after the move, and old checkpoints still load.
 
-Not changed (apart from the defaults above): networks, initialization, loss terms, optimizer
+Not changed with all flags off (apart from the defaults above): networks, initialization, loss terms, optimizer
 type, PPO/RND update, GAE, observation normalization, all other hyperparameters.
 
 ### Known difference to the original RND code (documented only)
@@ -443,10 +541,19 @@ It does support same-step autoreset and the `paper` episode definition.
 ## 5. Tests
 
 ```bash
-uv run pytest
+uv run pytest -m "not slow"     # quick suite: no training runs (about 1.5 minutes)
+uv run pytest                   # everything, including short training runs of ppo_rnd.py
 ```
 
-The tests check every setting that differs between the presets (episode end, step cap, noop
+Tests of the whole training loop (marked `slow`): the bonus of a repeatedly scored frame
+falls only if the predictor trains on it (`test_rnd_training_frames.py`); which frame is
+scored at an episode end, which frames the predictor trains on and which cell the bonus is
+counted at, for every combination of the flags (`test_rnd_scored_frames.py`); logging across
+a resume (`test_minigrid_logging.py`). `test_networks.py` pins every layer of the policy and
+the RND networks (sizes, initialization scales, leaky slope) for both actor heads, and checks
+that the default networks start from the same weights as the reference layout.
+
+The other tests check every setting that differs between the presets (episode end, step cap, noop
 start, fire reset, frame-stack padding), the pixel processing, clipped vs. unclipped rewards,
 room tracking and the same-step autoreset of the vector environment (also with
 multiprocessing). They also check both intrinsic-reward normalization modes against values

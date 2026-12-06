@@ -224,3 +224,109 @@ Spearman 0.56 → 0.82, windowed slope -0.45 → -0.23. SPS at the end: 410 (tim
 **Observations:** the run completes with the RoomChain flags and `--rnd-train-on-scored`; the
 statistics are logged and the visit counts add up. After 82k steps the agent rarely gets
 through the door, as expected this early. The numbers say nothing yet about learning.
+
+---
+
+## 2026-12-06: DoorKey-8x8 with the fix (`sanity_rnd_det_fix`)
+
+**Question:** does PPO+RND still solve DoorKey-8x8 when the predictor also trains on the last
+frame of every episode (`--rnd-train-on-scored`)?
+
+**Code:** `8c1fb9e` (the run started one minute after that commit; the run itself records no
+code version). The last frame of an episode is scored (the default; `--rnd-score-reset-frame`
+did not exist yet).
+**Machine:** Windows laptop, RTX 3050 (4 GB), CUDA. Run by Kati.
+
+**Command** (from the arguments saved in the checkpoint; same as `sanity_rnd_det` plus the flag):
+
+```
+uv run python ppo_rnd.py --env-id MiniGrid-DoorKey-8x8-v0 --num-envs 32 --vector-mode sync     --update-proportion 1.0 --mg-sticky-prob 0 --rnd-train-on-scored --seed 1     --total-timesteps 4000000 --exp-name sanity_rnd_det_fix
+```
+
+Planned for 4M steps; stopped after iteration 507 (2,076,672 steps). The last checkpoint and
+`.npz` are from iteration 500.
+
+**Results** (TensorBoard, up to iteration 507; the two earlier runs for comparison):
+
+| run | episodes | successes | success rate, last 10% of steps | first success (step) | episode length, last 10% | entropy | SPS |
+|---|---|---|---|---|---|---|---|
+| sanity_rnd_det_fix | 3,232 | 6 | 0.003 | 728,928 | 639.7 | 1.887 | 724 |
+| sanity_rnd_det (before the fix) | 5,844 | 3,115 | 0.994 | 179,040 | 70.8 | 0.685 | 680 |
+| sanity_ppo_det (`--int-coef 0`) | 3,110 | 18 | 0.009 | 30,528 | 638.4 | 1.940 | 658 |
+
+The 6 successes are at steps 728,928, 856,768, 872,992, 1,474,368, 1,509,280 and 2,003,584.
+Every reachable cell was visited (share 1.0, both rooms).
+
+Goal cell (6,6) at iteration 500: 6 visits, mean bonus 56.5; no visit in the last 10
+iterations. Other cells in that window: median 1.62, maximum 6.03.
+
+Bonus vs. visits at iteration 500 (sign convention as above):
+
+| cells | Spearman, whole run | Spearman, window | slope, window |
+|---|---|---|---|
+| all | 0.872 | 0.805 | -0.571 |
+| without the goal cell | 0.859 | 0.805 | -0.571 |
+
+**Observations:**
+- With the fix, RND does not solve DoorKey-8x8 in 2M steps: 6 successes, about as many as the
+  PPO baseline (18), and the policy stays close to uniform (entropy 1.887; ln 7 = 1.946).
+- So the 3,115 successes of `sanity_rnd_det` came from the goal frame's bonus, which never fell
+  because the predictor never trained on that frame. That run does not show that RND solves
+  DoorKey.
+- The bonus now follows the visit counts (windowed slope -0.57, close to the -0.5 of a
+  count-based bonus), and the goal cell no longer decides the statistics.
+- One seed per run. The goal's bonus over only 6 visits says nothing about how fast it falls.
+
+---
+
+## 2026-12-06: audit of the port against the original code, measurements
+
+**Question:** which differences between the port and the original RND code
+(openai/random-network-distillation, commit `f75c0f1`) can change what the agent learns?
+The differences are listed in the README (section 2, "Differences from the original code").
+This entry records the numbers quoted there.
+
+**Code:** `8c1fb9e`. **Machine:** Windows laptop, CPU only. No training; random actions.
+
+**Method and results:**
+
+- *Grayscale order.* 3,000 agent steps of random play per game. For each step, the 84x84 frame
+  made as in the port (ALE grayscale of the last two frames, then maximum) and as in the
+  original (maximum of the two RGB frames, then OpenCV grayscale). A single frame converts
+  identically in both ways (maximum difference 0 in all four games).
+
+  | game | pixels that differ | mean difference (gray levels) | largest difference | frames with a pixel off by more than 10 |
+  |---|---|---|---|---|
+  | Montezuma's Revenge | 0.03% | 0.0016 | 38 | 241 of 2,995 |
+  | Gravitar | 0.01% | 0.0004 | 28 | 111 of 2,995 |
+  | Venture | 0.02% | 0.0011 | 22 | 395 of 2,999 |
+  | Private Eye | 0.47% | 0.0243 | 30 | 2,629 of 2,999 |
+
+- *Last frame of an episode at game over* (`paper` preset, random play, 6 games each).
+  Montezuma's Revenge: in 6 of 6 games the last frame is identical to the frame before it (and
+  to 3-4 earlier frames of the episode). Gravitar: identical in 3 of 6; in the other 3 it
+  differs from the closest earlier frame of the episode in 28, 35 and 53 of 7,056 pixels.
+- *Sticky actions at a reset.* With repeat probability 0.9, 300 frames of RIGHT before
+  `reset_game()` and 20 frames of NOOP after it give the same screen as 300 frames of NOOP
+  before it (8 seeds, Montezuma's Revenge and Breakout). Control: RIGHT instead of NOOP after
+  the reset changes 192 and 96 pixels. So ALE forgets the previous action at a reset, as the
+  original's wrapper does.
+- *Leaky-ReLU slope in the RND networks, at initialisation* (same weights, 1,000 Montezuma
+  frames from random play, normalised with statistics from 2,000 earlier frames):
+
+  | slope | variance of the target features across frames | mean bonus |
+  |---|---|---|
+  | 0.01 (port default) | 0.206 | 144.6 |
+  | 0.2 (original) | 0.256 | 161.9 |
+
+- *Actor head at initialisation* (448 random non-negative inputs, 18 actions): standard
+  deviation of the logits 5.1e-5 (port default) vs. 7.1e-3 (original head); gradient of one
+  action's log-probability with respect to the head's input 1.1e-6 vs. 1.5e-4, about 140 times
+  smaller.
+- *Observation statistics on the goal cell (DoorKey).* In the checkpoints of `sanity_rnd_det`
+  and `sanity_rnd_det_fix` the variance of the goal cell's pixels is 1e-6 (a floor cell:
+  32-40), because the frame with the agent on the goal is never a rollout observation.
+
+**Observations:** the measurements at initialisation don't show what the slope and the actor
+head change during training; the last-frame numbers come from a random policy. Both need
+training runs to settle (planned: a short A/B for the actor head).

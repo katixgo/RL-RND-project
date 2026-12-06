@@ -24,6 +24,8 @@ dev = ["matplotlib==3.11.2", "pytest==9.2.0"]
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+# Quick suite (no training runs): uv run pytest -m "not slow"
+markers = ["slow: starts short ppo_rnd.py training runs"]
 
 [tool.uv]
 # Only resolve for the platforms the team uses (keeps uv.lock small and checkable).

@@ -43,6 +43,7 @@ def cell_bonus(run_dir: str, iteration: int) -> float:
     return float(arrays["window_mean_int_reward"][CELL])
 
 
+@pytest.mark.slow
 def test_repeatedly_scored_frame_bonus_falls_only_when_trained_on(tmp_path):
     on_dir = run(tmp_path / "on", "--rnd-train-on-scored")
     off_dir = run(tmp_path / "off")

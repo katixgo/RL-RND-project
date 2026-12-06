@@ -10,8 +10,15 @@ import pytest
 from minigrid.core.actions import Actions
 
 from minigrid_env import MiniGridConfig, make_env, make_vector_env
-from minigrid_logging import MiniGridLogger, average_ranks, log_log_slope, scored_positions, spearman
-from rnd import last_frames_for_rnd
+from minigrid_logging import (
+    MiniGridLogger,
+    average_ranks,
+    last_positions,
+    log_log_slope,
+    scored_positions,
+    spearman,
+)
+from rnd import frames_for_rnd, last_frames_for_rnd
 from test_minigrid_env import DOORKEY, DOORKEY_LIMIT, shortest_actions
 
 NO_STICKY = MiniGridConfig(sticky_prob=0.0)
@@ -31,11 +38,16 @@ class FakeWriter:
 
 
 # ---------------------------------------------------------------- pairing reward <-> cell
-def test_scored_position_belongs_to_the_frame_rnd_scores():
+@pytest.mark.parametrize("score_reset_frame", [False, True])
+def test_scored_position_belongs_to_the_frame_rnd_scores(score_reset_frame):
     """At every step, also at episode ends, the position is that of the frame RND scores.
 
     Two single envs get the same actions as the vector env. They are not reset automatically,
-    so after each step their frame and position are the real next observation.
+    so after each step their frame and position are the real next observation; after their
+    reset they show the first frame and the start cell of the new episode.
+    Default rule: RND scores the real next frame, at an episode end the last frame.
+    Reset rule (--rnd-score-reset-frame): at an episode end RND scores the first frame of the
+    new episode, and the position is the start cell.
     """
     envs = make_vector_env(DOORKEY, 2, seed=1, config=NO_STICKY, vector_mode="sync")
     singles = [make_env(DOORKEY, NO_STICKY) for _ in range(2)]
@@ -51,15 +63,28 @@ def test_scored_position_belongs_to_the_frame_rnd_scores():
             if t < len(script):
                 actions[0] = script[t]
             next_obs, _, _, _, infos = envs.step(actions)
-            frames = last_frames_for_rnd(next_obs, infos)
-            positions = scored_positions(infos)
+            frames = frames_for_rnd(next_obs, infos, score_reset_frame)
+            positions = scored_positions(infos, score_reset_frame)
+            if score_reset_frame:
+                # always the newest frame of the next rollout observation, so the predictor
+                # trains on every scored frame even without --rnd-train-on-scored
+                assert np.array_equal(frames, next_obs[:, 3])
+            else:
+                assert np.array_equal(frames, last_frames_for_rnd(next_obs, infos))
             for i, env in enumerate(singles):
                 obs, _, terminated, truncated, info = env.step(int(actions[i]))
-                assert np.array_equal(frames[i], obs[3])
-                assert tuple(positions[i]) == tuple(info["agent_pos"])
+                last_frame, last_cell = obs[3], tuple(info["agent_pos"])
+                assert tuple(last_positions(infos)[i]) == last_cell  # where the action led to
                 if terminated or truncated:
                     episode_ends += 1
-                    env.reset(seed=1)
+                    obs, info = env.reset(seed=1)
+                    if score_reset_frame:
+                        assert not np.array_equal(obs[3], last_frame)  # the two rules differ here
+                        assert np.array_equal(frames[i], obs[3])  # first frame of the new episode
+                        assert tuple(positions[i]) == tuple(info["agent_pos"])  # its start cell
+                        continue
+                assert np.array_equal(frames[i], last_frame)
+                assert tuple(positions[i]) == last_cell
         assert episode_ends >= 3  # env 0 at the goal (and later at the limit), env 1 at the limit
     finally:
         envs.close()
@@ -128,6 +153,42 @@ def test_logger_uses_final_cell_and_writes_episode_stats():
     assert writer.values("minigrid/first_success_step") == [100.0]
 
 
+def test_logger_with_reset_rule_counts_the_bonus_at_the_start_cell():
+    """--rnd-score-reset-frame: at an episode end RND scores the new episode's first frame, so
+    the bonus belongs to the start cell. The goal is never scored: n(goal) stays 0. Where the
+    agent really went (reached cells, rooms, episode statistics) does not depend on the rule."""
+    log = MiniGridLogger(DOORKEY, NO_STICKY, score_reset_frame=True)
+    writer = FakeWriter()
+    episode = {"r": 1.0, "l": 17, "success": 1, "cells": 10, "furthest_room": 2}
+    # env 0 reached the goal (6, 6) in this step; agent_pos already shows the new start (3, 4)
+    cells = log.on_step(fake_infos([(3, 4), (2, 2)], final={0: ((6, 6), episode)}), np.array([5.0, 1.0]), writer, 100)
+    assert cells.tolist() == [[3, 4], [2, 2]]  # the cells the two bonuses were counted at
+    assert log.visits[3, 4] == 1 and log.visits[6, 6] == 0
+    assert log.mean_int_reward()[3, 4] == 5.0 and np.isnan(log.mean_int_reward()[6, 6])
+    assert log.reached[6, 6] and not log.reached[3, 4]  # the action led to the goal, not to the start
+    assert log.rooms_visited == {1, 2}  # (2, 2) is in room 1, the goal in room 2
+    assert log.visited_share() == pytest.approx(2 / 31)  # (6, 6) and (2, 2)
+    assert writer.values("minigrid/episode_success") == [1.0] and log.first_success_step == 100
+
+    default = MiniGridLogger(DOORKEY, NO_STICKY)
+    cells = default.on_step(fake_infos([(3, 4), (2, 2)], final={0: ((6, 6), episode)}), np.array([5.0, 1.0]), writer, 100)
+    assert cells.tolist() == [[6, 6], [2, 2]]
+    assert np.array_equal(default.reached, log.reached) and default.rooms_visited == log.rooms_visited
+    assert np.array_equal(default.reached, default.visits > 0)  # default rule: reached = scored
+
+
+def test_state_without_reached_cells_loads_as_scored_cells():
+    """Checkpoints from before `reached` existed scored the last frame, where reached = n(s) > 0."""
+    log = MiniGridLogger(DOORKEY, NO_STICKY)
+    log.on_step(fake_infos([(1, 1), (2, 2)]), np.array([1.0, 1.0]), FakeWriter(), 2)
+    old_state = {k: v for k, v in log.state().items() if k != "reached"}
+    copy = MiniGridLogger(DOORKEY, NO_STICKY)
+    copy.load_state(old_state)
+    assert np.array_equal(copy.reached, log.reached) and copy.visited_share() == log.visited_share()
+    copy.load_state(log.state())
+    assert np.array_equal(copy.reached, log.reached)
+
+
 def test_logger_correlation_and_state_round_trip(tmp_path):
     log = MiniGridLogger(DOORKEY, NO_STICKY)
     writer = FakeWriter()
@@ -150,10 +211,12 @@ def test_logger_correlation_and_state_round_trip(tmp_path):
     assert np.array_equal(saved["mean_int_reward"], log.mean_int_reward(), equal_nan=True)
 
 
-def test_visit_counts_sum_to_agent_steps():
-    """Every agent step is counted exactly once, also across episode ends (goal and step limit)."""
+@pytest.mark.parametrize("score_reset_frame", [False, True])
+def test_visit_counts_sum_to_agent_steps(score_reset_frame):
+    """Every agent step is counted exactly once, also across episode ends (goal and step limit),
+    whichever frame RND scores at an episode end."""
     envs = make_vector_env(DOORKEY, 2, seed=1, config=NO_STICKY, vector_mode="sync")
-    log = MiniGridLogger(DOORKEY, NO_STICKY, bonus_window=3)
+    log = MiniGridLogger(DOORKEY, NO_STICKY, bonus_window=3, score_reset_frame=score_reset_frame)
     writer = FakeWriter()
     start = make_env(DOORKEY, NO_STICKY)
     start.reset(seed=1)
@@ -174,6 +237,9 @@ def test_visit_counts_sum_to_agent_steps():
         envs.close()
     assert writer.values("minigrid/episode_success") == [1.0, 0.0, 0.0]  # goal, then 2x step limit
     assert log.visits.sum() == 2 * steps
+    goal = (6, 6)
+    assert log.reached[goal]  # env 0 got there under both rules
+    assert log.visits[goal] == (0 if score_reset_frame else 1)  # but its frame is scored only by default
     assert log.window_visits().sum() == 2 * 3 * iteration_length  # the last 3 finished iterations
     assert log.iter_visits.sum() == 2 * (steps % iteration_length)  # the unfinished iteration
 
@@ -250,6 +316,7 @@ def run_training(tmp_path, *extra):
     return out.stdout
 
 
+@pytest.mark.slow
 def test_training_run_logs_minigrid_stats_and_resumes(tmp_path):
     import glob
 
