@@ -330,3 +330,182 @@ This entry records the numbers quoted there.
 **Observations:** the measurements at initialisation don't show what the slope and the actor
 head change during training; the last-frame numbers come from a random policy. Both need
 training runs to settle (planned: a short A/B for the actor head).
+
+---
+
+## 2026-12-06: full test suite and Atari check after adding `--original-code`
+
+**Question:** do the tests of the whole training loop pass, and does the Atari path with all
+new flags off still train exactly as at commit `8b26e1d`?
+
+**Code:** `a96c4c7`, no uncommitted change.
+**Machine:** Windows laptop, RTX 3050 (4 GB), CUDA.
+
+**Test suite** (`uv run pytest`): 120 passed in 2 min 15 s, including the 7 tests marked
+`slow` that start short training runs. `tests/test_rnd_scored_frames.py` ran for the first
+time and passed unchanged in all 5 flag combinations (default, `--rnd-train-on-scored`,
+`--rnd-score-reset-frame`, both, `--original-code`). It confirms through the training loop:
+with `--rnd-score-reset-frame` the scored frame at an episode end is the new episode's first
+frame and is counted at the start cell; with `--rnd-train-on-scored` the predictor trains on
+exactly the scored frames; with `--original-code` both hold.
+
+**Atari check:** same method as on 2026-12-05 (worktree at `8b26e1d`, the same command in
+both versions):
+
+```
+uv run python ppo_rnd.py --env-id Breakout-v5 --seed 1 --num-envs 8     --num-iterations-obs-norm-init 2 --total-timesteps 10240 --exp-name flagsoff_before|flagsoff_after
+uv run python same_scalars.py <run_before> <run_after>
+```
+
+Result: identical, all 11 scalars (52 episodes, 10 iterations); `charts/SPS` excluded. So
+with all new flags off the Atari pilots on `8b26e1d` are still reproduced.
+
+---
+
+## 2026-12-06: RoomChain N = 2 with the report configuration, and the actor-head A/B
+
+**Questions:**
+1. Does PPO+RND solve the 2-room chain with the report configuration (`--original-code`)?
+2. Does the actor head change how fast the policy leaves the uniform policy? Compared over the
+   first 1M steps: the original head (run a) against the CleanRL head (run b), all else equal.
+
+**Code:** `a96c4c7`. Run a started with no uncommitted change; when run b started, only
+`experiment_log.md` was changed (no code).
+**Machine:** Windows laptop, RTX 3050 (4 GB), CUDA. Started by Claude, one run after the other.
+
+**Commands:**
+
+```
+# a: report configuration, 732 iterations = 2,998,272 steps (51 min)
+uv run python ppo_rnd.py --env-id RoomChain-v0 --mg-num-rooms 2 --num-envs 32 --vector-mode sync \
+    --update-proportion 1.0 --mg-sticky-prob 0 --seed 1 --original-code \
+    --stop-after-iterations 732 --exp-name pilot2_chain_n2_rnd
+# b: the same without the original actor head, 244 iterations = 999,424 steps (17 min)
+uv run python ppo_rnd.py --env-id RoomChain-v0 --mg-num-rooms 2 --num-envs 32 --vector-mode sync \
+    --update-proportion 1.0 --mg-sticky-prob 0 --seed 1 --rnd-score-reset-frame --rnd-train-on-scored \
+    --rnd-leaky-slope 0.2 --stop-after-iterations 244 --exp-name ab_head_cleanrl_chain
+```
+
+The arguments saved in the checkpoints confirm the settings: a has the reset-frame rule,
+training on the scored frames, the original actor head and slope 0.2; b differs only in the
+actor head. Both exited with code 0. Environment: 2 rooms, episode limit 80, shortest path
+11 + 7 = 18 actions, sticky actions off.
+
+**Run a, whole run** (TensorBoard; `minigrid_cells_000732.npz`):
+
+| steps | episodes | success rate | reached room 2 | mean entropy |
+|---|---|---|---|---|
+| 0 - 0.25M | 3,104 | 0.001 | 0.012 | 1.914 |
+| 0.25M - 0.5M | 3,136 | 0.001 | 0.013 | 1.925 |
+| 0.5M - 0.75M | 3,113 | 0.002 | 0.025 | 1.906 |
+| 0.75M - 1M | 3,129 | 0.002 | 0.025 | 1.909 |
+| 1M - 1.25M | 3,715 | 0.315 | 0.402 | 1.648 |
+| 1.25M - 1.5M | 9,931 | 0.995 | 1.000 | 0.638 |
+| 1.5M - 1.75M | 11,351 | 0.999 | 1.000 | 0.527 |
+| 1.75M - 2M | 10,804 | 0.998 | 1.000 | 0.698 |
+| 2M - 2.25M | 11,069 | 0.999 | 1.000 | 0.669 |
+| 2.25M - 2.5M | 10,005 | 0.961 | 0.997 | 0.760 |
+| 2.5M - 2.75M | 12,215 | 0.999 | 1.000 | 0.422 |
+| 2.75M - 3M | 11,664 | 1.000 | 1.000 | 0.573 |
+
+93,236 episodes, 77,723 successes; first success at step 71,648. Last 10% of steps: success
+rate 1.000, mean episode length 21.2. Entropy stays below 1.896 from iteration 261
+(step 1,069,056) to the end; last value 0.697, minimum 0.340. All 51 cells reached. Scored
+frames: 2,292,932 in room 1, 705,340 in room 2 (sum = 2,998,272 = training steps).
+`losses/fwd_loss` 0.332 → 2.3e-6. Bonus vs. visits at the end: Spearman 0.953 over the whole
+run, 0.501 in the window, windowed slope -3.18. SPS at the end: 988.
+
+**Comparison a vs. b, first 999,424 steps** (244 iterations each):
+
+| | a: original head | b: CleanRL head |
+|---|---|---|
+| entropy, first iteration below ln 7 - 0.05 = 1.896 | iteration 20 (step 81,920) | iteration 86 (step 352,256) |
+| iterations below 1.896 | 27 of 244, in 10 short dips | 118 of 244 |
+| entropy below 1.896 until the end of the window from | not within the window (iteration 261, step 1,069,056) | iteration 184 (step 753,664) |
+| lowest entropy | 1.839 | 0.698 |
+| entropy at the end of the window | 1.919 | 0.732 |
+| mean entropy, first 100k steps | 1.909 | 1.938 |
+| episodes | 12,480 | 14,105 |
+| successes | 16 (0.0013) | 2,880 (0.204) |
+| first success (step) | 71,648 | 317,120 |
+| success rate, last 10% of the window | 0.002 | 0.934 |
+| episodes that reached room 2 | 235 (0.019) | 3,452 (0.245) |
+| scored frames in room 2 | 0.5% (iteration 250) | 5.0% (iteration 244) |
+
+Success rate per 100k steps:
+
+| steps | a | b |
+|---|---|---|
+| 0 - 500k (each 100k window) | 0.001 - 0.002 | 0.000 - 0.002 |
+| 500k - 600k | 0.001 | 0.002 |
+| 600k - 700k | 0.002 | 0.004 |
+| 700k - 800k | 0.001 | 0.019 |
+| 800k - 900k | 0.002 | 0.185 |
+| 900k - 1M | 0.002 | 0.935 |
+
+**Observations:**
+- Question 1: with the report configuration RND solves the 2-room chain. The success rate goes
+  from 0.002 to 0.995 between 1M and 1.5M steps and stays there, with one dip to 0.961
+  (2.25M - 2.5M). The PPO baseline for this is `pilot2_chain_n2_ppo` (next entry).
+- Question 2: the two measures point in opposite directions. By the agreed measure (first
+  iteration below 1.896) the original head is earlier (iteration 20 vs. 86), and its entropy is
+  lower in the first 100k steps (1.909 vs. 1.938). This fits the larger gradient through the
+  original head at initialisation (audit entry). But these are dips of 1 to 7 iterations, and
+  the entropy goes back above 1.896 each time. The lasting drop and the successes come earlier
+  with the CleanRL head: iteration 184 vs. 261, about 315k steps apart. Within the first 1M
+  steps b solves the task and a does not yet.
+- So "first iteration below 1.896" does not measure when learning starts here; "below until
+  the end from" does.
+- One seed per head. The runs don't show whether the 315k steps come from the head or from
+  chance; that needs more seeds. They do show that the original head does not prevent
+  learning, and that it does not speed it up in this run.
+- In run a the windowed slope is -3.18 at the end, far from the -0.5 of a count-based bonus.
+  Not examined. A guess: once the policy walks the same path every episode, the cells off
+  the path get very few visits in a window.
+
+---
+
+## 2026-12-06: RoomChain N = 2, PPO baseline for the report configuration (`pilot2_chain_n2_ppo`)
+
+**Question:** does PPO without the intrinsic reward solve the 2-room chain that RND solves in
+`pilot2_chain_n2_rnd` (previous entry)?
+
+**Code:** `a96c4c7`; uncommitted at the start: `experiment_log.md` only (no code).
+**Machine:** Windows laptop, RTX 3050 (4 GB), CUDA. Started by Claude after runs a and b.
+
+**Command** (732 iterations = 2,998,272 steps, 48 min, exit code 0):
+
+```
+uv run python ppo_rnd.py --env-id RoomChain-v0 --mg-num-rooms 2 --num-envs 32 --vector-mode sync \
+    --update-proportion 1.0 --mg-sticky-prob 0 --seed 1 --original-code --int-coef 0 \
+    --stop-after-iterations 732 --exp-name pilot2_chain_n2_ppo
+```
+
+Same as `pilot2_chain_n2_rnd` except `--int-coef 0`. The RND networks and the intrinsic value
+head are still trained (no `--drop-int-value-loss`); the intrinsic advantage has weight 0.
+
+**Results** (TensorBoard, whole run; `minigrid_cells_000732.npz`):
+
+| | pilot2_chain_n2_ppo | pilot2_chain_n2_rnd |
+|---|---|---|
+| episodes | 37,472 | 93,236 |
+| successes | 0 | 77,723 |
+| success rate, last 10% of steps | 0.000 | 1.000 |
+| episodes that reached room 2 | 223 (0.006) | 78,720 (0.844) |
+| episodes that reached room 2, first 1M steps | 0.006 | 0.019 |
+| mean episode length, last 10% of steps | 80.0 (the limit) | 21.2 |
+| entropy: first, last, lowest | 1.9445, 1.9459, 1.9417 | 1.9439, 0.697, 0.340 |
+| cells reached | 49 of 51 | 51 of 51 |
+| scored frames in room 2 | 3,894 (0.13%) | 705,340 (23.5%) |
+| SPS at the end | 1,039 | 988 |
+
+In every 250k-step window the PPO run has a success rate of 0 and reaches room 2 in 0.45% to
+0.77% of its episodes; the mean entropy is 1.9456 to 1.9459 (ln 7 = 1.9459).
+
+**Observations:**
+- PPO alone never reaches the goal in 3M steps, so it never sees a reward, and its policy
+  stays uniform for the whole run. It is a random policy here: 0 of 37,472 episodes succeed.
+- RND with the same settings solves the task from about 1.07M steps on. Before that it already
+  reaches room 2 about three times as often as PPO (0.019 vs. 0.006 of the episodes in the
+  first 1M steps) and has 16 successes.
+- One seed per run. When RND starts to learn can differ between seeds (see the A/B above).
