@@ -3,16 +3,25 @@
 University project on *Exploration by Random Network Distillation* (Burda et al., 2019,
 [arXiv:1810.12894](https://arxiv.org/abs/1810.12894)). This repository contains a port of
 CleanRL's PPO+RND script to current libraries (`gymnasium` + `ale-py`, PyTorch). It runs
-natively on Windows, macOS and Linux.
+natively on Windows, macOS and Linux. The same script also trains on small grid worlds
+(MiniGrid and our own `RoomChain-v0`), where we can count how often the agent visits each cell.
 
 | File | What it is |
 |---|---|
 | `ppo_rnd.py` | the training script (PPO + RND). Every change to the original is marked `PORT:` |
 | `rnd.py` | the RND parts, independent of PPO (networks, observation and intrinsic-reward normalization, intrinsic reward, predictor loss), so that other algorithms (e.g. DQN) can use them |
 | `atari_env.py` | the Atari environments (preprocessing, `paper` / `cleanrl` presets, room tracking) |
+| `minigrid_env.py` | the grid-world environments: wrappers that give MiniGrid envs the same 4 x 84 x 84 observations and vector-env interface as Atari |
+| `room_chain.py` | our own grid world `RoomChain-v0`: N rooms in a row, connected by doors |
+| `minigrid_logging.py` | grid-world statistics for TensorBoard (successes, cells visited, intrinsic reward vs. visit count per cell) |
 | `compare_runs.py` | plots learning curves of two groups of runs (e.g. reference vs. port) |
-| `tests/` | tests for the environments and the RND parts (`uv run pytest`) |
+| `same_scalars.py` | checks that two runs logged identical values (used to show that a code change leaves training unchanged) |
+| `save_minigrid_frames.py` | saves sample frames of the grid worlds to `results/minigrid_frames/` |
+| `experiment_log.md` | one entry per run or check: date, code version, command, result |
+| `results/` | saved plots of early Atari pilot runs, and the grid-world sample frames |
+| `tests/` | tests for the environments, the networks, the RND parts and the training loop (`uv run pytest`) |
 | `reference/` | the **unmodified** CleanRL script `ppo_rnd_envpool.py` with its own environment (Linux/WSL only) |
+| `pyproject.toml`, `uv.lock` | the packages we need and their exact versions (read by uv) |
 
 ---
 
@@ -109,6 +118,58 @@ minimal action set, rewards clipped to their sign for training.
 
 Logged episode returns are always **unclipped, full-game scores** (from game start to game over
 or step cap), in both presets.
+
+### Grid worlds (`MiniGrid-...` and `RoomChain-v0`)
+
+Env ids that start with `MiniGrid-`, and `RoomChain-v0`, are built by `minigrid_env.py`; all
+other ids are Atari. The networks, the training loop and RND are the same for both. The Atari
+flags (`--env-preset` and its overrides) give an error for a grid world, and the `--mg-...`
+flags give an error for Atari. We have used and tested `MiniGrid-DoorKey-8x8-v0` and
+`RoomChain-v0`.
+
+```bash
+uv run python ppo_rnd.py --env-id RoomChain-v0 --mg-num-rooms 2 --num-envs 32 --vector-mode sync \
+    --update-proportion 1.0 --original-code --total-timesteps 81920 --exp-name smoke_chain
+```
+
+What the agent gets in a grid world:
+
+- **Observation:** the last 4 frames, grayscale, 84x84, as for Atari; black frames after a
+  reset. MiniGrid's own envs show the whole grid (without the highlighted view cone);
+  RoomChain shows only the room the agent is in.
+- **Actions:** MiniGrid's 7 actions (turn left, turn right, forward, pick up, drop, toggle,
+  done).
+- **Reward:** 1 for reaching the goal, 0 otherwise. This replaces MiniGrid's reward, which
+  falls with the number of steps and so depends on the episode limit.
+- **Layout:** the same in every episode and every env. `--seed` changes the networks, the
+  sampled actions and the sticky actions, not the map.
+- **Sticky actions:** with probability 0.25 the previous action is repeated, per agent step.
+- **Episode end:** at the goal or at the step limit (DoorKey-8x8: 640 steps; RoomChain:
+  40 steps per room).
+
+**RoomChain-v0** (`room_chain.py`) is our own environment: N rooms of 7x7 cells (walls
+included) in a row. Neighbouring rooms are connected by one door, which the agent opens with
+`toggle` and which then stays open. The agent starts in room 1; the goal is in room N. The
+shortest path takes 11 actions in every room with a door and 7 in the last room (N = 2: 18).
+
+The rooms differ only in *where* their 6 gray floor tiles lie; any two rooms share at most 2
+tile positions. The reason: RND normalises every pixel and clips it at ±5, so for a rarely
+seen room only the position of a pattern reaches RND, not its brightness. In a control where
+rooms differed only in brightness, 680 pixels differed in the raw frames but only 242 after
+the normalisation; with the tile positions, the two most similar rooms differ in at least
+1,110 pixels (`experiment_log.md`, RoomChain checks). The tiles don't block the agent. With
+these settings at most 23 rooms are possible. Sample frames are in `results/minigrid_frames/`.
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--mg-sticky-prob` | 0.25 | probability of repeating the previous action (0 = no sticky actions) |
+| `--mg-bonus-window` | 10 | number of recent iterations for the windowed statistics (see "MiniGrid statistics") |
+| `--mg-num-rooms` | 6 | RoomChain only: number of rooms N |
+| `--mg-steps-per-room` | 40 | RoomChain only: the episode limit is this × N agent steps |
+| `--mg-room-tiles` | 6 | RoomChain only: floor tiles per room |
+| `--mg-room-max-shared` | 2 | RoomChain only: most tile positions any two rooms may share |
+
+The settings all grid-world runs share are under "Standard settings for grid-world runs".
 
 ### Training-loop settings (CleanRL vs. original RND code)
 
@@ -222,7 +283,7 @@ Algorithm 1 and Appendix A. The measurements are in `experiment_log.md` (2026-12
 | Frame scored at an episode end | the first frame of the new episode (its vector env replaces the last observation with the reset observation) | the last frame of the finished episode | `--rnd-score-reset-frame` |
 | Predictor training frames | the scored frames | the rollout observations. Together with the row above, an episode's last frame is then scored but never trained on (section 4, point 3) | `--rnd-train-on-scored` |
 | Leaky-ReLU slope in the RND networks | 0.2 | 0.01. At initialisation the target's features vary 20% less between frames | `--rnd-leaky-slope 0.2` |
-| Actor head | `hidden + relu(linear(hidden))`, init scale 0.1, then one linear layer, 0.01 | two layers, both 0.01, no skip connection. At initialisation the logits are about 140 times smaller, and so is the policy's gradient into the shared layers: the policy starts more slowly | `--original-actor-head` |
+| Actor head | `hidden + relu(linear(hidden))`, init scale 0.1, then one linear layer, 0.01 | two layers, both 0.01, no skip connection. At initialisation the logits are about 140 times smaller, and so is the policy's gradient into the shared layers. Whether this changes how fast the agent learns is open: in one A/B on RoomChain (one seed per head) the port's head learned earlier (`experiment_log.md`, actor-head A/B) | `--original-actor-head` |
 | Observation statistics | rollout observations; every scored frame enters them one rollout later | rollout observations. With the default scoring rule the last frames of episodes never enter them (DoorKey: the goal cell's pixels have variance 1e-6, so that patch always reaches RND clipped at ±5) | as the original with `--rnd-score-reset-frame` |
 | PPO baseline | `int_coeff=0` keeps the intrinsic value loss | the same with `--int-coef 0` (see above) | none needed; `--drop-int-value-loss` is our addition |
 | Third convolution of the policy | 4×4 | 3×3, as in Mnih et al. (2015), which the paper names as its encoder | none |
@@ -323,9 +384,15 @@ configuration"). Earlier grid-world runs fall into two groups, and neither count
 - with `--rnd-train-on-scored` only (`sanity_rnd_det_fix`, `pilot_chain_*`): the last frame of
   an episode is scored and trained on. The original code never shows RND that frame.
 
+First runs with the report configuration (`pilot2_chain_n2_rnd`, `pilot2_chain_n2_ppo`,
+RoomChain with 2 rooms, 3M steps, one seed): RND solves the task from about 1.1M steps on,
+the PPO baseline never reaches the goal. They are pilots: one seed each. See
+`experiment_log.md`.
+
 Atari: the runs on commit `8b26e1d` (32 envs) are pilots, before the fix. With all new flags
-off, the code is meant to train exactly as `8b26e1d`. `same_scalars.py` checks this; see
-experiment_log.md for the last check.
+off, the code trains exactly as `8b26e1d`: `same_scalars.py` found all logged values identical
+(last checked on commit `a96c4c7`, see `experiment_log.md`). Repeat the check after every
+change to `ppo_rnd.py`, `rnd.py` or `atari_env.py`.
 
 #### MiniGrid statistics (`minigrid/...`, MiniGrid env ids only; see `minigrid_logging.py`)
 
@@ -493,10 +560,12 @@ With `--env-preset cleanrl --int-reward-norm cleanrl --anneal-lr --max-grad-norm
 7. New flags: `--adam-eps` (was hard-coded 1e-5); the flags that follow the original code,
    all default off (`--rnd-score-reset-frame`, `--rnd-train-on-scored`,
    `--original-actor-head`, `--rnd-leaky-slope`, and `--original-code` for all four);
-   `--drop-int-value-loss`; and with no effect on training `--device`, env overrides,
-   checkpoint flags and `--debug-dump-dir` (saves each rollout's frames for the tests). `--cuda` and `--capture-video` are kept for compatibility
-   (`--capture-video` is unused, as in the original). The help texts of `--int-coef` and
-   `--ext-coef` were swapped in the original and are fixed (the values are unchanged).
+   `--drop-int-value-loss`; the grid-world flags (`--mg-...`, no effect on Atari runs); and
+   with no effect on training `--device`, env overrides, checkpoint flags and
+   `--debug-dump-dir` (saves each rollout's frames for the tests). `--cuda` and
+   `--capture-video` are kept for compatibility (`--capture-video` is unused, as in the
+   original). The help texts of `--int-coef` and `--ext-coef` were swapped in the original and
+   are fixed (the values are unchanged).
 8. **Resume:** see "Checkpoints". After a resume the games restart, with seeds derived from
    the iteration.
 9. **Stale first observation**, kept as in the reference (the original RND code instead
@@ -513,15 +582,18 @@ With `--env-preset cleanrl --int-reward-norm cleanrl --anneal-lr --max-grad-norm
     training loop; they are the functions `intrinsic_reward` and `predictor_loss` in `rnd.py`,
     with the same operations. A short run gave bit-identical logged values and checkpoints
     before and after the move, and old checkpoints still load.
+11. **Grid worlds:** the reference is Atari only. Grid-world env ids are built by
+    `minigrid_env.py` and logged by `minigrid_logging.py` (section 2, "Grid worlds"). For
+    Atari env ids this code is not used, and Atari training is unchanged (checked with
+    `same_scalars.py`, see `experiment_log.md`).
 
 Not changed with all flags off (apart from the defaults above): networks, initialization, loss terms, optimizer
 type, PPO/RND update, GAE, observation normalization, all other hyperparameters.
 
-### Known difference to the original RND code (documented only)
+### Differences to the original RND code
 
-The original max-pools two RGB frames and then converts them to grayscale with OpenCV. envpool
-and our port first convert each frame to grayscale with the ALE palette and then max-pool.
-This can change individual pixel values slightly.
+These are listed in section 2, "Differences from the original code", with the flag that
+removes each one where there is a flag.
 
 ### Why not ale-py's built-in vector environment?
 
@@ -541,8 +613,8 @@ It does support same-step autoreset and the `paper` episode definition.
 ## 5. Tests
 
 ```bash
-uv run pytest -m "not slow"     # quick suite: no training runs (about 1.5 minutes)
-uv run pytest                   # everything, including short training runs of ppo_rnd.py
+uv run pytest -m "not slow"     # quick suite: no training runs (under 1 minute on a laptop)
+uv run pytest                   # everything, including short training runs (about 2.5 minutes)
 ```
 
 Tests of the whole training loop (marked `slow`): the bonus of a repeatedly scored frame
@@ -561,6 +633,12 @@ computed by hand, `RunningMeanStd`, and the RND interface in `rnd.py` (observati
 normalization, intrinsic reward, predictor loss and its random mask, no gradients into the
 target network).
 
+Grid worlds: `test_minigrid_env.py` checks the wrappers (fixed layout, pixels, goal reward,
+sticky actions, episode statistics, autoreset); `test_room_chain.py` checks the RoomChain
+layout, the one-way doors, the shortest path, the tile positions and how different the rooms
+look after RND's normalisation; `test_minigrid_logging.py` checks the visit counts and the
+bonus-vs-visits statistics under both scoring rules.
+
 ---
 
 ## Credits
@@ -572,4 +650,4 @@ target network).
   was used only as a reference for its settings; no code was copied from it.
 - **envpool** ([sail-sg/envpool](https://github.com/sail-sg/envpool)), Apache-2.0: `atari_env.py`
   reimplements the behaviour of `envpool/atari/atari_env.h`.
-- **Arcade Learning Environment / ale-py** and **Gymnasium** (Farama Foundation).
+- **Arcade Learning Environment / ale-py**, **Gymnasium** and **MiniGrid** (Farama Foundation).
