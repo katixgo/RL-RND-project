@@ -86,22 +86,26 @@ class ObsNormalizer:
 
 
 class RNDModel(nn.Module):
-    def __init__(self, input_size, output_size):
+    # PORT: leaky_slope is the slope of the LeakyReLUs for negative inputs. 0.01 (default) is
+    # PyTorch's default, as in the reference script; the original code uses TensorFlow's
+    # default, 0.2 (--rnd-leaky-slope 0.2).
+    def __init__(self, input_size, output_size, leaky_slope: float = 0.01):
         super().__init__()
 
         self.input_size = input_size
         self.output_size = output_size
+        self.leaky_slope = leaky_slope
 
         feature_output = 7 * 7 * 64
 
         # Prediction network
         self.predictor = nn.Sequential(
             layer_init(nn.Conv2d(in_channels=1, out_channels=32, kernel_size=8, stride=4)),
-            nn.LeakyReLU(),
+            nn.LeakyReLU(leaky_slope),
             layer_init(nn.Conv2d(in_channels=32, out_channels=64, kernel_size=4, stride=2)),
-            nn.LeakyReLU(),
+            nn.LeakyReLU(leaky_slope),
             layer_init(nn.Conv2d(in_channels=64, out_channels=64, kernel_size=3, stride=1)),
-            nn.LeakyReLU(),
+            nn.LeakyReLU(leaky_slope),
             nn.Flatten(),
             layer_init(nn.Linear(feature_output, 512)),
             nn.ReLU(),
@@ -113,11 +117,11 @@ class RNDModel(nn.Module):
         # Target network
         self.target = nn.Sequential(
             layer_init(nn.Conv2d(in_channels=1, out_channels=32, kernel_size=8, stride=4)),
-            nn.LeakyReLU(),
+            nn.LeakyReLU(leaky_slope),
             layer_init(nn.Conv2d(in_channels=32, out_channels=64, kernel_size=4, stride=2)),
-            nn.LeakyReLU(),
+            nn.LeakyReLU(leaky_slope),
             layer_init(nn.Conv2d(in_channels=64, out_channels=64, kernel_size=3, stride=1)),
-            nn.LeakyReLU(),
+            nn.LeakyReLU(leaky_slope),
             nn.Flatten(),
             layer_init(nn.Linear(feature_output, 512)),
         )
@@ -223,3 +227,19 @@ def last_frames_for_rnd(next_obs_np: np.ndarray, infos: dict) -> np.ndarray:
         for i in np.flatnonzero(infos["_final_obs"]):
             frames[i] = infos["final_obs"][i][3]
     return frames
+
+
+def frames_for_rnd(next_obs_np: np.ndarray, infos: dict, score_reset_frame: bool = False) -> np.ndarray:
+    """PORT: the frame of each env that RND scores after a step (newest frame, uint8).
+
+    The two rules differ only on a step that ends an episode:
+    - score_reset_frame=False (default): the last frame of the finished episode
+      (last_frames_for_rnd), as the reference effectively does.
+    - score_reset_frame=True (--rnd-score-reset-frame): the first frame of the new episode, as
+      the original code does. Its vector env replaces the last observation with the reset
+      observation, so RND never sees an episode's last frame. With same-step autoreset that
+      frame is simply the newest frame of `next_obs`, which is also the next rollout observation.
+    """
+    if score_reset_frame:
+        return next_obs_np[:, 3].copy()
+    return last_frames_for_rnd(next_obs_np, infos)

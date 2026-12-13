@@ -21,14 +21,15 @@ from torch.utils.tensorboard import SummaryWriter
 
 import atari_env
 import minigrid_env
+from minigrid_logging import MiniGridLogger  # PORT: MiniGrid statistics
 # PORT: the RND parts (and layer_init) live in rnd.py, so that other algorithms can use them too
 from rnd import (
     ObsNormalizer,
     RewardForwardFilter,
     RNDModel,
     RunningMeanStd,
+    frames_for_rnd,
     intrinsic_reward,
-    last_frames_for_rnd,
     layer_init,
     load_rms_state,
     predictor_loss,
@@ -99,6 +100,20 @@ class Args:
     # RND arguments
     update_proportion: float = 0.25
     """proportion of exp used for predictor update"""
+    rnd_train_on_scored: bool = False
+    """PORT: train the RND predictor on the frames the intrinsic reward scored, as the original code does, instead of the rollout observations (default, as the reference). Which frame is scored at an episode end is set by --rnd-score-reset-frame. See README, differences."""
+    rnd_score_reset_frame: bool = False
+    """PORT: at an episode end, compute the intrinsic reward on the first frame of the new episode, as the original code does, instead of the last frame of the finished episode (default, as the reference). See README, differences."""
+    rnd_leaky_slope: float = 0.01
+    """PORT: slope of the LeakyReLUs in the RND networks for negative inputs. 0.01 (default) is PyTorch's default, as the reference; the original code uses TensorFlow's default 0.2."""
+    original_actor_head: bool = False
+    """PORT: actor head of the original code: hidden + relu(linear(hidden), init scale 0.1), then one linear layer (init scale 0.01), the same layout as the critic. Default: the reference's head (two layers, both init scale 0.01, no skip connection)."""
+    original_code: bool = False
+    """PORT: the report configuration. Turns on everything that follows the original code and is off by default: --rnd-score-reset-frame, --rnd-train-on-scored, --original-actor-head and --rnd-leaky-slope 0.2."""
+    drop_int_value_loss: bool = False
+    """PORT: leave the intrinsic value loss out of the total loss, for a PPO baseline whose shared layers learn from the extrinsic reward only. Only with --int-coef 0. Default off: with --int-coef 0 the intrinsic value head is still trained, as in the original code."""
+    debug_dump_dir: Optional[str] = None
+    """PORT: for tests: save each rollout's observations, dones, scored frames and predictor training frames to <dir>/rollout_<iteration>.npz. No effect on training."""
     int_coef: float = 1.0
     """coefficient of intrinsic reward (PORT: help text fixed, swapped with ext_coef in the original)"""
     ext_coef: float = 2.0
@@ -128,8 +143,8 @@ class Args:
     """"async": one process per env; "sync": all envs in the main process (for debugging)"""
 
     # PORT: MiniGrid settings (see minigrid_env.py); used only for MiniGrid-* and RoomChain-v0 env ids
-    mg_sticky_prob: float = 0.25
-    """MiniGrid: probability of repeating the previously executed action (per agent step)"""
+    mg_sticky_prob: Optional[float] = None
+    """MiniGrid: probability of repeating the previously executed action, per agent step (default 0.25)"""
     mg_noise_type: Literal["none", "white", "static", "patch"] = "none"
     """MiniGrid: passive observation noise type"""
     mg_noise_prob: float = 0.05
@@ -138,7 +153,16 @@ class Args:
     """MiniGrid: square patch size in pixels for patch noise"""
     mg_intermediate_rewards: bool = False
     """MiniGrid: if toggled, +0.5 key (once), +0.5 door (once), +1.0 goal, -1.0 hazard"""
-    
+    mg_bonus_window: Optional[int] = None
+    """MiniGrid logging: number of recent iterations for the windowed bonus-vs-visits statistics (default 10)"""
+    mg_num_rooms: Optional[int] = None
+    """RoomChain-v0: number of rooms N (default 6)"""
+    mg_steps_per_room: Optional[int] = None
+    """RoomChain-v0: episode limit = this * N agent steps (default 40)"""
+    mg_room_tiles: Optional[int] = None
+    """RoomChain-v0: floor tiles per room (default 6)"""
+    mg_room_max_shared: Optional[int] = None
+    """RoomChain-v0: most tile cells any two rooms may share (default 2); limits N, see room_chain.max_rooms"""
     # PORT: checkpointing
     checkpoint_dir: str = "checkpoints"
     """checkpoints are saved to <checkpoint_dir>/<run_name>/latest.pt"""
@@ -160,8 +184,11 @@ class Args:
 
 # ALGO LOGIC: initialize agent here:
 class Agent(nn.Module):
-    def __init__(self, envs):
+    # PORT: original_actor_head selects the actor head (see Args.original_actor_head). With False
+    # (default) the layers, their order and their initialization are those of the reference.
+    def __init__(self, envs, original_actor_head: bool = False):
         super().__init__()
+        self.original_actor_head = original_actor_head
         self.network = nn.Sequential(
             layer_init(nn.Conv2d(4, 32, 8, stride=4)),
             nn.ReLU(),
@@ -176,18 +203,30 @@ class Agent(nn.Module):
             nn.ReLU(),
         )
         self.extra_layer = nn.Sequential(layer_init(nn.Linear(448, 448), std=0.1), nn.ReLU())
-        self.actor = nn.Sequential(
-            layer_init(nn.Linear(448, 448), std=0.01),
-            nn.ReLU(),
-            layer_init(nn.Linear(448, envs.single_action_space.n), std=0.01),
-        )
+        if original_actor_head:
+            # PORT: as the original code: logits = linear(hidden + relu(linear(hidden))), the
+            # same layout as the critic below (extra_layer, then critic_ext / critic_int).
+            self.actor_extra = nn.Sequential(layer_init(nn.Linear(448, 448), std=0.1), nn.ReLU())
+            self.actor = layer_init(nn.Linear(448, envs.single_action_space.n), std=0.01)
+        else:
+            self.actor = nn.Sequential(
+                layer_init(nn.Linear(448, 448), std=0.01),
+                nn.ReLU(),
+                layer_init(nn.Linear(448, envs.single_action_space.n), std=0.01),
+            )
         self.critic_ext = layer_init(nn.Linear(448, 1), std=0.01)
         self.critic_int = layer_init(nn.Linear(448, 1), std=0.01)
+
+    def actor_logits(self, hidden):
+        """PORT: the action logits from the output of `network`, for either actor head."""
+        if self.original_actor_head:
+            return self.actor(hidden + self.actor_extra(hidden))
+        return self.actor(hidden)
 
     # PORT: x may be uint8; `x / 255.0` gives the same float32 values as for a float32 input.
     def get_action_and_value(self, x, action=None):
         hidden = self.network(x / 255.0)
-        logits = self.actor(hidden)
+        logits = self.actor_logits(hidden)
         probs = Categorical(logits=logits)
         features = self.extra_layer(hidden)
         if action is None:
@@ -232,11 +271,62 @@ def finished_games(infos: dict):
         stats = {"r": float(ep["r"][i]), "l": int(ep["l"][i])}
         if "rooms" in ep:
             stats["rooms"] = ep["rooms"][i]
-        if "success" in ep:
-            stats["success"] = float(ep["success"][i])
-        if "unique_tiles" in ep:
-            stats["unique_tiles"] = int(ep["unique_tiles"][i])
         yield i, stats
+
+
+# PORT: flags that only one environment family reads. Giving one for the other family is an
+# error, so that the logged settings always match what the run actually did.
+ATARI_ONLY_FLAGS = ("episodic_life", "max_episode_steps", "noop_max", "fire_reset", "stack_padding")
+ROOMCHAIN_ONLY_FLAGS = ("mg_num_rooms", "mg_steps_per_room", "mg_room_tiles", "mg_room_max_shared")
+MINIGRID_ONLY_FLAGS = ("mg_sticky_prob", "mg_bonus_window") + ROOMCHAIN_ONLY_FLAGS
+
+
+def check_env_flags(args: Args, is_minigrid: bool):
+    """Stop with an error if a flag of the other environment family (or a RoomChain-only flag for
+    another MiniGrid env) was given."""
+    if is_minigrid:
+        given = [k for k in ATARI_ONLY_FLAGS if getattr(args, k) is not None]
+        if args.env_preset != "paper":  # has a default, so only a changed value is detectable
+            given.append("env_preset")
+        if args.env_id != minigrid_env.ROOMCHAIN_ID:
+            given += [k for k in ROOMCHAIN_ONLY_FLAGS if getattr(args, k) is not None]
+    else:
+        given = [k for k in MINIGRID_ONLY_FLAGS if getattr(args, k) is not None]
+    if given:
+        flags = ", ".join("--" + k.replace("_", "-") for k in given)
+        family = "MiniGrid" if is_minigrid else "Atari"
+        raise SystemExit(f"error: {flags} has no effect for the {family} env {args.env_id!r}")
+
+
+# PORT: what --original-code turns on (the report configuration): every setting that follows
+# the original code and is off by default.
+ORIGINAL_CODE_SETTINGS = {
+    "rnd_score_reset_frame": True,
+    "rnd_train_on_scored": True,
+    "original_actor_head": True,
+    "rnd_leaky_slope": 0.2,
+}
+
+
+def resolve_flags(args: Args):
+    """PORT: apply --original-code and refuse flag combinations that make no sense.
+
+    Afterwards `args` holds the values the run really uses, so the logged hyperparameters and
+    the checkpoint show them.
+    """
+    if args.original_code:
+        if args.rnd_leaky_slope not in (Args.rnd_leaky_slope, ORIGINAL_CODE_SETTINGS["rnd_leaky_slope"]):
+            raise SystemExit(
+                f"error: --original-code sets --rnd-leaky-slope {ORIGINAL_CODE_SETTINGS['rnd_leaky_slope']}, "
+                f"but {args.rnd_leaky_slope} was given"
+            )
+        for key, value in ORIGINAL_CODE_SETTINGS.items():
+            setattr(args, key, value)
+    if args.drop_int_value_loss and args.int_coef != 0:
+        raise SystemExit(
+            "error: --drop-int-value-loss needs --int-coef 0 (with an intrinsic reward, the "
+            "intrinsic advantages come from the intrinsic value head, so it must be trained)"
+        )
 
 
 # PORT: checkpointing -------------------------------------------------------------------------
@@ -299,6 +389,7 @@ if __name__ == "__main__":
         run_name = checkpoint["run_name"]
         print(f"resuming {run_name} from {checkpoint_path} (iteration {checkpoint['update']}, global_step {checkpoint['global_step']})")
     else:
+        resolve_flags(args)  # PORT: --original-code and flag checks
         args.batch_size = int(args.num_envs * args.num_steps)
         args.minibatch_size = int(args.batch_size // args.num_minibatches)
         args.num_iterations = args.total_timesteps // args.batch_size
@@ -306,14 +397,21 @@ if __name__ == "__main__":
     checkpoint_path = os.path.join(args.checkpoint_dir, run_name, "latest.pt")
     # PORT: resolve the environment preset and overrides
     # MiniGrid env ids go to minigrid_env.py, all others to atari_env.py (same interface)
-    if minigrid_env.is_minigrid_env(args.env_id):
+    is_minigrid = minigrid_env.is_minigrid_env(args.env_id)
+    check_env_flags(args, is_minigrid)
+    if is_minigrid:
         env_lib = minigrid_env
-        env_config = minigrid_env.MiniGridConfig(
+        env_config = minigrid_env.make_config(
+            args.env_id,
             sticky_prob=args.mg_sticky_prob,
             noise_type=args.mg_noise_type,
             noise_prob=args.mg_noise_prob,
             patch_size=args.mg_patch_size,
             intermediate_rewards=args.mg_intermediate_rewards,
+            num_rooms=args.mg_num_rooms,
+            steps_per_room=args.mg_steps_per_room,
+            room_tiles=args.mg_room_tiles,
+            room_max_shared=args.mg_room_max_shared,
         )
         env_label = "MiniGrid"
     else:
@@ -366,8 +464,15 @@ if __name__ == "__main__":
     envs = env_lib.make_vector_env(args.env_id, args.num_envs, args.seed, env_config, args.vector_mode)
     assert isinstance(envs.single_action_space, gym.spaces.Discrete), "only discrete action space is supported"
 
-    agent = Agent(envs).to(device)
-    rnd_model = RNDModel(4, envs.single_action_space.n).to(device)
+    # PORT: MiniGrid statistics (visit counts, intrinsic reward per cell, ...); None for Atari
+    mg_logger = (
+        MiniGridLogger(args.env_id, env_config, args.mg_bonus_window, args.rnd_score_reset_frame)
+        if is_minigrid else None
+    )
+
+    # PORT: actor head and leaky slope are options; the defaults build the reference's networks
+    agent = Agent(envs, args.original_actor_head).to(device)
+    rnd_model = RNDModel(4, envs.single_action_space.n, args.rnd_leaky_slope).to(device)
     combined_parameters = list(agent.parameters()) + list(rnd_model.predictor.parameters())
     optimizer = optim.Adam(
         combined_parameters,
@@ -386,6 +491,14 @@ if __name__ == "__main__":
     logprobs = torch.zeros((args.num_steps, args.num_envs)).to(device)
     rewards = torch.zeros((args.num_steps, args.num_envs)).to(device)
     curiosity_rewards = torch.zeros((args.num_steps, args.num_envs)).to(device)
+    # PORT: the frames RND scored (newest frame only, uint8); kept only for --rnd-train-on-scored
+    # (and for the test dump)
+    scored_frames = (
+        torch.zeros((args.num_steps, args.num_envs, 84, 84), dtype=torch.uint8).to(device)
+        if args.rnd_train_on_scored or args.debug_dump_dir else None
+    )
+    # PORT: for the test dump only: the cell the MiniGrid logger paired with each scored frame
+    dump_cells = np.zeros((args.num_steps, args.num_envs, 2), dtype=np.int64) if args.debug_dump_dir else None
     dones = torch.zeros((args.num_steps, args.num_envs)).to(device)
     ext_values = torch.zeros((args.num_steps, args.num_envs)).to(device)
     int_values = torch.zeros((args.num_steps, args.num_envs)).to(device)
@@ -405,6 +518,8 @@ if __name__ == "__main__":
         discounted_reward.rewems = checkpoint["reward_filter"]
         avg_returns.extend(checkpoint["avg_returns"])
         all_rooms.update(checkpoint["all_rooms"])
+        if mg_logger is not None and checkpoint.get("minigrid") is not None:
+            mg_logger.load_state(checkpoint["minigrid"])
         global_step = checkpoint["global_step"]
         start_update = checkpoint["update"] + 1
     start_global_step = global_step
@@ -468,8 +583,20 @@ if __name__ == "__main__":
             rewards[step] = torch.tensor(reward).to(device).view(-1)
             next_obs, next_done = torch.from_numpy(next_obs_np).to(device), torch.Tensor(done).to(device)
             with torch.no_grad():  # PORT: no_grad (the original kept only `.data` of the result)
-                rnd_next_obs = normalize_obs(torch.from_numpy(last_frames_for_rnd(next_obs_np, infos)).to(device))
+                # PORT: the frame RND scores: each env's real next frame; at an episode end the
+                # last frame of the old episode (default) or, with --rnd-score-reset-frame, the
+                # first frame of the new one (see rnd.frames_for_rnd)
+                scored = torch.from_numpy(frames_for_rnd(next_obs_np, infos, args.rnd_score_reset_frame)).to(device)
+                rnd_next_obs = normalize_obs(scored)
                 curiosity_rewards[step] = intrinsic_reward(rnd_model, rnd_next_obs)  # PORT: moved to rnd.py
+                if scored_frames is not None:
+                    scored_frames[step] = scored
+            if mg_logger is not None:
+                # PORT: raw intrinsic rewards (normalised only after the rollout), paired with the
+                # cells of the frames RND just scored
+                cells = mg_logger.on_step(infos, curiosity_rewards[step].cpu().numpy(), writer, global_step)
+                if dump_cells is not None:
+                    dump_cells[step] = cells
             # PORT: log when a full game ends (game over or step cap); the original logged at
             # game over only (`done and lives == 0`). Returns are unclipped full-game scores.
             for idx, ep in finished_games(infos):
@@ -481,10 +608,6 @@ if __name__ == "__main__":
                     msg = f", rooms={list(ep['rooms'])}"
                     writer.add_scalar("charts/episode_rooms", len(ep["rooms"]), global_step)
                     writer.add_scalar("charts/total_rooms", len(all_rooms), global_step)
-                if "success" in ep:
-                    writer.add_scalar("charts/goal_success", ep["success"], global_step)
-                if "unique_tiles" in ep:
-                    writer.add_scalar("charts/unique_tiles", ep["unique_tiles"], global_step)
                 print(
                     f"global_step={global_step}, episodic_return={ep['r']}, curiosity_reward={np.mean(curiosity_rewards[step].cpu().numpy())}{msg}"
                 )
@@ -552,6 +675,24 @@ if __name__ == "__main__":
 
         # PORT: the RND input is normalized per minibatch below (same statistics, same values)
         # instead of once for the whole batch, to save GPU memory.
+        # PORT: frames the predictor trains on. Default (as the reference): the newest frame of each
+        # rollout observation. --rnd-train-on-scored: the frames scored in the rollout, as the
+        # original code. Without --rnd-score-reset-frame the two sets differ at episode ends, where
+        # the scored last frame is not a rollout observation; with it, the scored frames are the
+        # rollout observations shifted by one step.
+        b_rnd_frames = scored_frames.reshape(-1, 84, 84) if args.rnd_train_on_scored else b_obs[:, 3]
+        if args.debug_dump_dir:  # PORT: for tests, no effect on training
+            os.makedirs(args.debug_dump_dir, exist_ok=True)
+            np.savez(
+                os.path.join(args.debug_dump_dir, f"rollout_{update:06d}.npz"),
+                obs_newest=obs[:, :, 3].cpu().numpy(),  # newest frame of each rollout observation
+                dones=dones.cpu().numpy(),  # 1 = the observation starts a new episode
+                next_obs_newest=next_obs[:, 3].cpu().numpy(),  # the observation after the rollout
+                next_done=next_done.cpu().numpy(),
+                scored=scored_frames.cpu().numpy(),
+                trained=b_rnd_frames.reshape(args.num_steps, args.num_envs, 84, 84).cpu().numpy(),
+                scored_cells=dump_cells,
+            )
 
         clipfracs = []
         for epoch in range(args.update_epochs):
@@ -561,7 +702,7 @@ if __name__ == "__main__":
                 mb_inds = b_inds[start:end]
 
                 # PORT: moved to rnd.py (same operations)
-                forward_loss = predictor_loss(rnd_model, normalize_obs(b_obs[mb_inds, 3]), args.update_proportion)
+                forward_loss = predictor_loss(rnd_model, normalize_obs(b_rnd_frames[mb_inds]), args.update_proportion)
                 _, newlogprob, entropy, new_ext_values, new_int_values = agent.get_action_and_value(
                     b_obs[mb_inds], b_actions.long()[mb_inds]
                 )
@@ -599,7 +740,8 @@ if __name__ == "__main__":
                     ext_v_loss = 0.5 * ((new_ext_values - b_ext_returns[mb_inds]) ** 2).mean()
 
                 int_v_loss = 0.5 * ((new_int_values - b_int_returns[mb_inds]) ** 2).mean()
-                v_loss = ext_v_loss + int_v_loss
+                # PORT: --drop-int-value-loss (only with --int-coef 0) leaves the intrinsic part out
+                v_loss = ext_v_loss if args.drop_int_value_loss else ext_v_loss + int_v_loss
                 entropy_loss = entropy.mean()
                 loss = pg_loss - args.ent_coef * entropy_loss + v_loss * args.vf_coef + forward_loss
 
@@ -628,6 +770,8 @@ if __name__ == "__main__":
         sps = int((global_step - start_global_step) / (time.time() - start_time))
         print("SPS:", sps)
         writer.add_scalar("charts/SPS", sps, global_step)
+        if mg_logger is not None:
+            mg_logger.log_iteration(writer, global_step)  # PORT: MiniGrid statistics
 
         # PORT: checkpointing
         stop = args.stop_after_iterations is not None and update - start_update + 1 >= args.stop_after_iterations
@@ -649,8 +793,11 @@ if __name__ == "__main__":
                     "all_rooms": sorted(all_rooms),
                     "rng": rng_states(device),
                     "wandb_id": wandb.run.id if args.track else None,
+                    "minigrid": mg_logger.state() if mg_logger is not None else None,
                 },
             )
+            if mg_logger is not None:
+                mg_logger.save_arrays(os.path.dirname(checkpoint_path), update)
             print(f"checkpoint saved: {checkpoint_path} (iteration {update})")
         if stop:
             print(f"stopping after {args.stop_after_iterations} iterations; resume with --resume {checkpoint_path}")

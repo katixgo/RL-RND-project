@@ -15,6 +15,9 @@ import gymnasium as gym
 import minigrid  # registers the MiniGrid-* env ids with gymnasium
 import numpy as np
 
+import room_chain  # registers RoomChain-v0 with gymnasium
+from room_chain import ROOMCHAIN_ID
+
 cv2.setNumThreads(1)  # one env per process; avoid oversubscribing CPU cores (as in atari_env.py)
 
 class FixedLayout(gym.Wrapper):
@@ -34,12 +37,13 @@ class FixedLayout(gym.Wrapper):
         return self.env.reset(seed=self.layout_seed, options=options)
 
 class PixelObs(gym.Wrapper):
-    """Observation: the last `stack_num` frames of the full map, grayscale, img_size x img_size, uint8.
+    """Observation: the last `stack_num` frames, grayscale, img_size x img_size, uint8.
 
-    Each frame: MiniGrid's RGB render of the whole grid (no view-cone highlight) -> grayscale
-    -> resize with INTER_AREA -> optional passive observation noise. After a reset the stack is
-    padded with black frames, as in the `paper` preset of atari_env.py. The newest frame is the
-    last one, as for Atari.
+    Each frame: the env's get_frame (no view-cone highlight) -> grayscale -> resize with
+    INTER_AREA -> optional passive observation noise. For MiniGrid's own envs get_frame is the
+    whole grid; for RoomChain-v0 it is the current room, already 84 x 84 (the resize then changes
+    nothing). After a reset the stack is padded with black frames, as in the `paper` preset of
+    atari_env.py. The newest frame is the last one, as for Atari.
     """
 
     def __init__(
@@ -104,6 +108,12 @@ class PixelObs(gym.Wrapper):
     def _obs(self) -> np.ndarray:
         return np.stack(self._stack, axis=0)
 
+def agent_on_goal(env: gym.Env) -> bool:
+    """True if the agent stands on a goal cell."""
+    base = env.unwrapped
+    cell = base.grid.get(*base.agent_pos)
+    return cell is not None and cell.type == "goal"
+
 class GoalReward(gym.Wrapper):
     """Reward 1.0 at the goal, with optional one-time intermediate (+0.5) and hazard (-1.0) rewards.
 
@@ -124,9 +134,7 @@ class GoalReward(gym.Wrapper):
 
     def step(self, action):
         obs, reward, terminated, truncated, info = self.env.step(action)
-        base = self.env.unwrapped
-        cell = base.grid.get(*base.agent_pos)
-        at_goal = bool(terminated and cell is not None and cell.type == "goal")
+        at_goal = terminated and agent_on_goal(self.env)
         info["minigrid_reward"] = float(reward)
         info["at_goal"] = at_goal
 
@@ -139,6 +147,7 @@ class GoalReward(gym.Wrapper):
         elif terminated:
             shaped -= 1.0
 
+        base = self.env.unwrapped
         if not self._got_key and base.carrying is not None and base.carrying.type == "key":
             self._got_key = True
             shaped += 0.5
@@ -184,41 +193,93 @@ class StickyAction(gym.Wrapper):
         info["sticky_repeat"] = repeat
         return obs, reward, terminated, truncated, info
 
-class EpisodeStats(gym.Wrapper):
-    """At the end of an episode, info["episode"] holds its return "r", length "l",
-    "success" (0/1), and "unique_tiles" visited.
+def room_map(grid) -> np.ndarray:
+    """Room number of every cell, shape (width, height): 1, 2, ... from left to right, 0 for walls.
 
-    Same core keys as atari_env.AtariEnv, so ppo_rnd.finished_games reads them unchanged.
+    A room is an area connected without passing a wall or a door. A door cell belongs to the
+    lower-numbered room next to it (the room before the door, seen from the left).
+    """
+    rooms = np.zeros((grid.width, grid.height), dtype=np.int64)
+
+    def neighbours(x, y):
+        for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+            if 0 <= nx < grid.width and 0 <= ny < grid.height:
+                yield nx, ny
+
+    def is_floor(x, y):  # anything the agent can stand on, except doors
+        obj = grid.get(x, y)
+        return obj is None or obj.type not in ("wall", "door")
+
+    number = 0
+    for x in range(grid.width):  # column by column, so rooms are numbered from left to right
+        for y in range(grid.height):
+            if rooms[x, y] or not is_floor(x, y):
+                continue
+            number += 1
+            rooms[x, y] = number
+            todo = [(x, y)]  # flood fill: give every connected floor cell the same number
+            while todo:
+                for nx, ny in neighbours(*todo.pop()):
+                    if not rooms[nx, ny] and is_floor(nx, ny):
+                        rooms[nx, ny] = number
+                        todo.append((nx, ny))
+    for x in range(grid.width):
+        for y in range(grid.height):
+            obj = grid.get(x, y)
+            if obj is not None and obj.type == "door":
+                rooms[x, y] = min(rooms[n] for n in neighbours(x, y) if rooms[n])
+    return rooms
+
+
+class EpisodeStats(gym.Wrapper):
+    """Episode statistics in `info`, read by ppo_rnd.finished_games and minigrid_logging.py.
+
+    Every step (and reset): info["agent_pos"] = the agent's cell (x, y) after the step.
+    At the end of an episode, info["episode"] holds
+      "r"  return,  "l"  length in agent steps (same keys as atari_env.AtariEnv),
+      "success"        1 if the episode terminated with the agent on a goal cell, else 0
+                       (independent of the reward, so other rewards or penalties don't count),
+      "cells"          number of distinct cells the agent stood on (start cell included),
+      "furthest_room"  highest room number reached (see room_map).
     In MiniGrid every episode end is a full game end (no lives).
     """
 
     def reset(self, *, seed=None, options=None):
+        obs, info = self.env.reset(seed=seed, options=options)
+        self._rooms = room_map(self.env.unwrapped.grid)
         self._return = 0.0
         self._length = 0
-        self._success = False
-        obs, info = self.env.reset(seed=seed, options=options)
-        self._visited = {tuple(int(v) for v in self.env.unwrapped.agent_pos)}
+        pos = self._agent_pos()
+        self._cells = {pos}
+        self._furthest_room = int(self._rooms[pos])
+        info["agent_pos"] = np.array(pos)
         return obs, info
 
     def step(self, action):
         obs, reward, terminated, truncated, info = self.env.step(action)
         self._return += reward
         self._length += 1
-        self._visited.add(tuple(int(v) for v in self.env.unwrapped.agent_pos))
-        if info.get("at_goal"):
-            self._success = True
+        pos = self._agent_pos()
+        self._cells.add(pos)
+        self._furthest_room = max(self._furthest_room, int(self._rooms[pos]))
+        info["agent_pos"] = np.array(pos)
         if terminated or truncated:
             info["episode"] = {
                 "r": self._return,
                 "l": self._length,
-                "success": float(self._success),
-                "unique_tiles": len(self._visited),
+                "success": int(terminated and agent_on_goal(self.env)),
+                "cells": len(self._cells),
+                "furthest_room": self._furthest_room,
             }
         return obs, reward, terminated, truncated, info
 
+    def _agent_pos(self) -> tuple[int, int]:
+        x, y = self.env.unwrapped.agent_pos
+        return int(x), int(y)
+
 @dataclass(frozen=True)
 class MiniGridConfig:
-    """MiniGrid settings. Stage 2 adds the RoomChain settings."""
+    """MiniGrid settings. The room fields are RoomChain-v0 only and None for every other env."""
 
     sticky_prob: float = 0.25
     """probability of repeating the previously executed action (--mg-sticky-prob)"""
@@ -232,18 +293,48 @@ class MiniGridConfig:
     """square patch size in pixels for patch noise (--mg-patch-size)"""
     intermediate_rewards: bool = False
     """if True, +0.5 key (once), +0.5 door (once), +1.0 goal, -1.0 hazard (--mg-intermediate-rewards)"""
+    num_rooms: int | None = None
+    """RoomChain: number of rooms N (--mg-num-rooms)"""
+    steps_per_room: int | None = None
+    """RoomChain: episode limit = steps_per_room * N agent steps (--mg-steps-per-room)"""
+    room_tiles: int | None = None
+    """RoomChain: floor tiles per room (--mg-room-tiles)"""
+    room_max_shared: int | None = None
+    """RoomChain: most tile cells any two rooms share (--mg-room-max-shared)"""
 
+ROOM_FIELDS = ("num_rooms", "steps_per_room", "room_tiles", "room_max_shared")
+
+def make_config(env_id: str, **overrides) -> MiniGridConfig:
+    """MiniGridConfig with every override that is not None applied (as atari_env.make_config).
+
+    For RoomChain-v0 the room fields start from room_chain.DEFAULTS, so the config (and the
+    `env_config` text in TensorBoard) lists every value used. Other envs take no room fields.
+    """
+    values = {k: v for k, v in overrides.items() if v is not None}
+    if env_id == ROOMCHAIN_ID:
+        values = {**room_chain.DEFAULTS, **values}
+    elif any(k in values for k in ROOM_FIELDS):
+        raise ValueError(f"{', '.join(k for k in ROOM_FIELDS if k in values)}: only for {ROOMCHAIN_ID}")
+    return MiniGridConfig(**values)
 
 def describe(config: MiniGridConfig) -> str:
-    return ", ".join(f"{k}={v}" for k, v in asdict(config).items())
+    return ", ".join(f"{k}={v}" for k, v in asdict(config).items() if v is not None)
 
 def make_env(env_id: str, config: MiniGridConfig, seed: int = 0) -> gym.Env:
     """One MiniGrid env; wrappers from the inside out. `seed` drives sticky actions and noise."""
-    env = gym.make(env_id)
+    room_kwargs = {k: getattr(config, k) for k in ROOM_FIELDS if getattr(config, k) is not None}
+    if env_id == ROOMCHAIN_ID:
+        env = gym.make(env_id, **room_kwargs)  # missing fields: room_chain.DEFAULTS
+        pixel_obs = partial(PixelObs, tile_size=room_chain.TILE_PIXELS)  # 7 cells * 12 px = 84 px
+    elif room_kwargs:
+        raise ValueError(f"{', '.join(room_kwargs)}: only for {ROOMCHAIN_ID}")
+    else:
+        env = gym.make(env_id)
+        pixel_obs = PixelObs
     env = FixedLayout(env, config.layout_seed)
     env = GoalReward(env, intermediate_rewards=config.intermediate_rewards)
     env = StickyAction(env, config.sticky_prob, seed)
-    env = PixelObs(
+    env = pixel_obs(
         env,
         noise_type=config.noise_type,
         noise_prob=config.noise_prob,
@@ -270,5 +361,5 @@ def make_vector_env(
 
 def is_minigrid_env(env_id: str) -> bool:
     """True for the env ids this module handles: MiniGrid-* and RoomChain-v0."""
-    return env_id.startswith("MiniGrid-") or env_id == "RoomChain-v0"
+    return env_id.startswith("MiniGrid-") or env_id == ROOMCHAIN_ID
 
