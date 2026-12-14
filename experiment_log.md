@@ -509,3 +509,357 @@ In every 250k-step window the PPO run has a success rate of 0 and reaches room 2
   reaches room 2 about three times as often as PPO (0.019 vs. 0.006 of the episodes in the
   first 1M steps) and has 16 successes.
 - One seed per run. When RND starts to learn can differ between seeds (see the A/B above).
+
+---
+
+## 2026-12-06: RoomChain with 1, 3 and 4 rooms and with sticky actions (`scale_*`)
+
+Entry written on 2026-12-13 from the run files; the runs were not logged when they were made.
+
+**Question** (inferred from the settings, not written down at the time): how does the report
+configuration behave with more or fewer rooms than 2, and with sticky actions?
+
+**Code:** not recorded in the run files. Inferred from the start times and the commit times:
+`scale_s08_n2_rnd` and `scale_s25_n2_rnd` started at 14:31, when the last commit was `fc88db0`
+(14:24); `198b4ba` was committed at 15:18, while they ran. `scale_n1_ppo` (15:44),
+`scale_n3_rnd` (16:16) and `scale_n4_rnd` (18:18) started after `198b4ba`. The code is the same
+in `a96c4c7`, `fc88db0` and `198b4ba` (they differ only in `README.md` and
+`experiment_log.md`). Uncommitted changes at the start: not recorded.
+**Machine:** not recorded in the run files; the run folders are on the Windows laptop
+(RTX 3050). Run by Kati. The runs overlapped in time (see the table), so `charts/SPS` is not
+comparable between them.
+
+**Commands** (rebuilt from the hyperparameters stored in TensorBoard: every value that differs
+from the default; the order of the flags is not recorded):
+
+```
+uv run python ppo_rnd.py --env-id RoomChain-v0 --mg-num-rooms <N> --num-envs 32 --vector-mode sync \
+    --update-proportion 1.0 --mg-sticky-prob <p> --seed 1 --original-code \
+    --stop-after-iterations 1220 --exp-name <name>
+```
+
+| `<name>` | `<N>` | `<p>` | further flag | started | last logged |
+|---|---|---|---|---|---|
+| `scale_s08_n2_rnd` | 2 | 0.08 | | 14:31 | 16:02 |
+| `scale_s25_n2_rnd` | 2 | 0.25 | | 14:31 | 16:02 |
+| `scale_n1_ppo` | 1 | 0 | `--int-coef 0` | 15:44 | 18:25 |
+| `scale_n3_rnd` | 3 | 0 | | 16:16 | 18:18 |
+| `scale_n4_rnd` | 4 | 0 | | 18:18 | 19:45 |
+
+The stored environment settings are the same in all five apart from the rooms and the sticky
+probability: 40 steps per room, 6 tiles per room, at most 2 shared.
+
+**Not in the files:** the two sticky runs have `--stop-after-iterations 1220` stored but end
+after 754 and 762 iterations; their last checkpoint and `.npz` are from iteration 750. Kati
+stopped them by hand at about 3M steps. The files show only that they ended early, not why.
+
+**Results** (TensorBoard, whole run; 1,220 iterations = 4,997,120 steps):
+
+| run | method | rooms | sticky | steps (iterations) | success rate, last 10% of steps | furthest room reached | solved at | above 90% to the end from | entropy first | entropy last |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `scale_n1_ppo` | PPO | 1 | 0 | 4,997,120 (1,220) | 1.000 | 1 of 1 | 0.1M | 2.0M | 1.937 | 0.178 |
+| `scale_s08_n2_rnd` | RND | 2 | 0.08 | 3,088,384 (754) | 0.999 | 2 of 2 | 1.4M | 1.4M | 1.943 | 0.876 |
+| `scale_s25_n2_rnd` | RND | 2 | 0.25 | 3,121,152 (762) | 0.997 | 2 of 2 | 1.6M | 1.6M | 1.942 | 0.705 |
+| `scale_n3_rnd` | RND | 3 | 0 | 4,997,120 (1,220) | 0.982 | 3 of 3 | 1.0M | 4.6M | 1.943 | 0.843 |
+| `scale_n4_rnd` | RND | 4 | 0 | 4,997,120 (1,220) | 0.965 | 4 of 4 | 1.3M | 4.6M | 1.940 | 0.740 |
+
+"Solved at" is the start of the first window of 100,000 steps in which more than 90% of the
+episodes reach the goal, so it is exact to 100,000 steps. "Above 90% to the end from" is the
+start of the first window from which every later window is above 90%. ln 7 = 1.946 is the
+entropy of a uniform policy.
+
+| run | episodes | successes | first success (step) | mean episode length, last 10% (shortest path) | cells reached | scored frames per room (newest `.npz`) |
+|---|---|---|---|---|---|---|
+| `scale_n1_ppo` | 656,462 | 653,077 | 2,432 | 7.3 (7) | 25 of 25 | 100% |
+| `scale_s08_n2_rnd` | 83,617 | 66,222 | 71,680 | 25.9 (18) | 51 of 51 | 77.2%, 22.8% (iteration 750) |
+| `scale_s25_n2_rnd` | 66,899 | 47,836 | 73,888 | 31.7 (18) | 51 of 51 | 82.5%, 17.5% (iteration 750) |
+| `scale_n3_rnd` | 95,757 | 82,173 | 789,344 | 40.4 (29) | 77 of 77 | 50.8%, 32.4%, 16.8% |
+| `scale_n4_rnd` | 77,601 | 69,023 | 1,115,360 | 55.5 (40) | 103 of 103 | 38.0%, 27.1%, 22.7%, 12.2% |
+
+**Unusual:**
+
+- `scale_n3_rnd` loses the solution for about 0.8M steps and finds it again. Success rate and
+  mean entropy per 100,000-step window:
+
+  | window starts at | 3.7M | 3.8M | 3.9M | 4.0M | 4.1M | 4.2M | 4.3M | 4.4M | 4.5M | 4.6M |
+  |---|---|---|---|---|---|---|---|---|---|---|
+  | success rate | 1.00 | 0.82 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.89 | 1.00 |
+  | entropy | 0.95 | 1.31 | 1.83 | 1.94 | 1.94 | 1.94 | 1.94 | 1.92 | 1.29 | 0.78 |
+
+  The policy goes back to uniform. In the 10 iterations before iteration 1,000 (4.10M steps)
+  99.6% of the scored frames are in room 1; before iteration 950 (3.89M) the shares were 32%,
+  50% and 18% for rooms 1 to 3, and before iteration 1,150 (4.71M) they are 37%, 40% and 23%
+  again. The cause is not examined.
+- `scale_n4_rnd` has two shorter dips: 0.86 in the window from 2.3M and 0.65 in the window
+  from 4.5M (mean entropy 1.01 and 1.42). Each lasts one window.
+- `scale_n1_ppo` has one dip: 0.88 in the window from 1.9M. The lowest entropy of the run,
+  0.018, is at step 1,929,216, inside that window.
+
+**Observations:**
+- PPO alone solves the 1-room task: the goal is 7 actions from the start, random actions find
+  it (first success at step 2,432), and the success rate is above 90% from the second window
+  on. So the baseline fails only once a door is in the way (2 rooms: `pilot2_chain_n2_ppo`).
+- RND solves 3 and 4 rooms with seed 1, at 1.0M and 1.3M steps. That is about as early as
+  with 2 rooms (1.2M, `pilot2_chain_n2_rnd`). One seed each, and for 3 rooms the seeds range from 1.0M to
+  3.2M (entry of 2026-12-13), so these runs show no trend over the number of rooms.
+- With sticky actions the 2-room task is solved at 1.4M (p = 0.08) and 1.6M (p = 0.25) steps,
+  against 1.2M without. One seed each; the difference is smaller than the spread between
+  seeds for 3 rooms.
+- A solved task can be lost again. The success rate in the last 10% of steps does not show
+  this; the "above 90% to the end from" column does.
+
+---
+
+## 2026-12-13: RoomChain N = 3, RND and PPO, seeds 1 to 3 (`report_chain_n3_*`)
+
+**Question:** does the 3-room result hold over three seeds: RND solves the chain, PPO does not?
+RND seed 1 is `scale_n3_rnd` (entry above), which has the same settings.
+
+**Code:** not recorded in the run files. The last commit was `198b4ba` (2026-12-06; there is
+no later commit). Uncommitted changes at the start: not recorded; the working tree was clean
+when checked at 17:51.
+**Machine:** not recorded in the run files; Windows laptop (RTX 3050). Run by Kati in two
+terminals at the same time, RND in one and PPO in the other.
+
+**Commands** (as stored in TensorBoard):
+
+```
+# RND, seeds 2 and 3
+uv run python ppo_rnd.py --env-id RoomChain-v0 --mg-num-rooms 3 --num-envs 32 --vector-mode sync \
+    --update-proportion 1.0 --mg-sticky-prob 0 --original-code --seed <s> \
+    --stop-after-iterations 1220 --exp-name report_chain_n3_rnd
+# PPO baseline, seeds 1, 2 and 3
+uv run python ppo_rnd.py --env-id RoomChain-v0 --mg-num-rooms 3 --num-envs 32 --vector-mode sync \
+    --update-proportion 1.0 --mg-sticky-prob 0 --original-code --int-coef 0 --seed <s> \
+    --stop-after-iterations 1220 --exp-name report_chain_n3_ppo
+```
+
+**Results** (TensorBoard, whole run; all runs have ended; measures as defined in the entry above):
+
+| run | seed | status | started, last logged | steps (iterations) | success rate, last 10% of steps | furthest room reached | solved at | above 90% to the end from | entropy first | entropy last |
+|---|---|---|---|---|---|---|---|---|---|---|
+| RND `scale_n3_rnd` | 1 | finished (6 Dec) | 16:16, 18:18 | 4,997,120 (1,220) | 0.982 | 3 of 3 | 1.0M | 4.6M | 1.943 | 0.843 |
+| RND `report_chain_n3_rnd` | 2 | finished | 12:18, 14:35 | 4,997,120 (1,220) | 1.000 | 3 of 3 | 1.3M | 1.3M | 1.944 | 0.850 |
+| RND `report_chain_n3_rnd` | 3 | finished | 14:35, 17:36 | 4,997,120 (1,220) | 0.999 | 3 of 3 | 3.2M | 3.2M | 1.941 | 0.649 |
+| PPO `report_chain_n3_ppo` | 1 | finished | 12:18, 14:32 | 4,997,120 (1,220) | 0.000 | 2 of 3 | not solved | – | 1.946 | 1.946 |
+| PPO `report_chain_n3_ppo` | 2 | finished | 14:33, 17:32 | 4,997,120 (1,220) | 0.000 | 2 of 3 | not solved | – | 1.946 | 1.946 |
+| PPO `report_chain_n3_ppo` | 3 | finished | 17:32, 19:21 | 4,997,120 (1,220) | 0.000 | 3 of 3 | not solved | – | 1.945 | 1.946 |
+
+| run | seed | episodes | successes | first success (step) | mean episode length, last 10% (shortest path 29) | cells reached | scored frames in rooms 1, 2, 3 |
+|---|---|---|---|---|---|---|---|
+| RND | 2 | 110,330 | 99,834 | 1,153,376 | 37.8 | 77 of 77 | 52.6%, 29.5%, 17.9% |
+| RND | 3 | 71,043 | 44,677 | 2,612,800 | 37.4 | 77 of 77 | 71.7%, 19.5%, 8.8% |
+| PPO | 1 | 41,632 | 0 | none | 120.0 (the limit) | 52 of 77 | 4,978,496; 18,624; 0 |
+| PPO | 2 | 41,632 | 0 | none | 120.0 (the limit) | 51 of 77 | 4,979,501; 17,619; 0 |
+| PPO | 3 | 41,632 | 0 | none | 120.0 (the limit) | 54 of 77 | 4,979,368; 17,728; 24 |
+
+The PPO runs reach room 2 in 1.5% (seed 1), 1.4% (seed 2) and 1.5% (seed 3) of their episodes.
+Seeds 1 and 2 never enter room 3. Seed 3 enters it in 1 of its 41,632 episodes (the episode
+ending at step 686,080; 24 scored frames in room 3) and does not reach the goal.
+
+**Unusual:** PPO seed 3 ran alone after 17:36 and took 1 h 49 min. From 17:53 to at least 18:04
+it ran at about 20 s per iteration instead of about 5 s (seen while it ran: the laptop was on
+battery, and the run files were being read for this log until 18:00). It was not stopped or
+resumed: one TensorBoard file, `resume` = None, all 1,220 iterations logged.
+
+**Also on this day, stopped runs (not results):** `report_chain_n2_rnd` and
+`report_chain_n2_ppo`, seed 2, with the 2-room commands of `pilot2_chain_n2_*`
+(`--stop-after-iterations 732`). Both ran from 12:11 to 12:16 and end after 36 iterations
+(147,456 steps); there is no checkpoint and no `.npz`, only the TensorBoard folder. They were
+stopped by hand when the plan changed to 3 rooms; the files show only that they ended early.
+RND: 1 success in 1,883 episodes (step 86,432); PPO: 0 in 1,824. In the RND run the last
+episode has a success value but no length and room value (the run ended between two writes).
+
+**Observations:**
+- RND solves the 3-room chain in 3 of 3 seeds, at 1.0M, 1.3M and 3.2M steps. Seed 3 has its
+  first success only at 2.61M steps. The time until RND starts to learn differs by a factor of
+  three between seeds, so the report should give the range, and a budget of 3M steps would
+  have counted seed 3 as not solved.
+- Seed 1 lost the solution between 3.8M and 4.6M steps (entry above); seeds 2 and 3 stay above
+  90% once solved.
+- PPO has no success in 3 of 3 seeds (124,896 episodes together) and a uniform policy from
+  start to end (entropy 1.945 to 1.946; ln 7 = 1.946). Room 3 is entered once in these 124,896
+  episodes (15M steps), and the goal never.
+
+---
+
+## 2026-12-13: Montezuma's Revenge, RND and PPO, seeds 1 to 3 (`report_rnd`, `report_ppo`)
+
+Entry written on 2026-12-14 from the run files (folder `atari_report` next to the repo, copied
+into `runs/` and `checkpoints/`). The runs were made on Renku and were not logged at the time.
+
+**Question:** does the port with the report configuration behave on Montezuma's Revenge as the
+paper describes: RND finds more rooms and more reward than the PPO baseline?
+
+**Code:** not recorded in the run files. The stored arguments contain `--original-code`, which
+exists from `a96c4c7` on (`a96c4c7`, `fc88db0` and `198b4ba` contain the same code). Which
+commit the clone on Renku had, and whether it had uncommitted changes: not recorded.
+**Machine:** a Renku session (Linux; the log files say `device: cuda`). GPU type and session
+size: not recorded. The log files start with `nohup`. Per seed, the RND run and the PPO run
+ran at the same time; the seeds ran one after another.
+
+**Commands** (rebuilt from the hyperparameters stored in TensorBoard: every value that differs
+from the default; the command line itself is not stored):
+
+```
+# RND, seeds 1, 2 and 3
+uv run python ppo_rnd.py --env-id MontezumaRevenge-v5 --num-envs 32 --update-proportion 1.0 \
+    --original-code --seed <s> --stop-after-iterations 5000 --exp-name report_rnd
+# PPO baseline, seeds 1, 2 and 3
+uv run python ppo_rnd.py --env-id MontezumaRevenge-v5 --num-envs 32 --update-proportion 1.0 \
+    --original-code --int-coef 0 --seed <s> --stop-after-iterations 5000 --exp-name report_ppo
+```
+
+Environment as stored (`--env-preset paper`, `--vector-mode async`, both defaults):
+`episodic_life=False, max_episode_steps=4500, noop_max=0, fire_reset=False, stack_padding=zeros,
+frame_skip=4, stack_num=4, img_size=84, repeat_action_probability=0.25, full_action_space=False`.
+
+**Length:** 5,000 iterations = 20,480,000 agent steps per run (81.9M frames with frame skip 4).
+The paper runs most of its experiments for 1.97 billion frames (30,000 iterations with 128
+envs), so these runs have about 4% of that length.
+
+**Results** (TensorBoard, whole run; times on the laptop clock, CET; all six runs finished and
+have one TensorBoard file and `resume` = None):
+
+| run | seed | started, last logged | steps (iterations) | episodes | mean episodic return, last 25% of steps | highest return of one episode | rooms found | most rooms in one episode | entropy first | entropy last |
+|---|---|---|---|---|---|---|---|---|---|---|
+| RND `report_rnd` | 1 | 13 Dec 17:39, 20:09 | 20,480,000 (5,000) | 16,372 | 2,556 | 2,900 | 9 | 7 | 2.885 | 2.197 |
+| RND `report_rnd` | 2 | 13 Dec 20:09, 22:37 | 20,480,000 (5,000) | 25,491 | 1,383 | 2,600 | 14 | 9 | 2.884 | 2.436 |
+| RND `report_rnd` | 3 | 13 Dec 22:37, 14 Dec 01:00 | 20,480,000 (5,000) | 23,026 | 3,217 | 6,600 | 12 | 10 | 2.885 | 2.105 |
+| PPO `report_ppo` | 1 | 13 Dec 17:39, 20:10 | 20,480,000 (5,000) | 33,870 | 346 | 500 | 5 | 4 | 2.888 | 2.819 |
+| PPO `report_ppo` | 2 | 13 Dec 20:10, 22:42 | 20,480,000 (5,000) | 33,688 | 209 | 2,500 | 6 | 5 | 2.888 | 2.586 |
+| PPO `report_ppo` | 3 | 13 Dec 22:42, 14 Dec 01:08 | 20,480,000 (5,000) | 38,698 | 178 | 400 | 3 | 2 | 2.888 | 2.497 |
+
+- **Mean of 3 seeds:** return over the last 25% of steps 2,385 for RND and 245 for PPO; rooms
+  found 11.7 for RND and 4.7 for PPO.
+- "Last 25% of steps" = the episodes that ended after step 15,360,000. "Rooms found" = the last
+  value of `charts/total_rooms`; it equals the number of rooms in the checkpoint's `all_rooms`.
+- A uniform policy over the 18 actions has entropy ln 18 = 2.890.
+- Speed: 2,210 to 2,280 steps per second on average, with two runs at a time; 2.4 to 2.5 hours
+  per run.
+
+Mean episodic return per quarter of the run (episodes that ended in steps 0 to 5.12M, to
+10.24M, to 15.36M, to 20.48M):
+
+| run | seed | quarter 1 | quarter 2 | quarter 3 | quarter 4 |
+|---|---|---|---|---|---|
+| RND | 1 | 36 | 1,125 | 2,390 | 2,556 |
+| RND | 2 | 63 | 677 | 1,306 | 1,383 |
+| RND | 3 | 0.5 | 299 | 508 | 3,217 |
+| PPO | 1 | 0.2 | 0.1 | 1.0 | 346 |
+| PPO | 2 | 0.2 | 0.3 | 0.7 | 209 |
+| PPO | 3 | 0.2 | 0.4 | 0.4 | 178 |
+
+**Not in the files:** the commit and any uncommitted change, the GPU and the session size, the
+command line, and why 5,000 iterations were chosen.
+
+**Unusual:**
+- All three PPO runs have a return near 0 for the first three quarters and rise only in the
+  last one. So the PPO result depends strongly on where the run ends.
+- The highest return of PPO seed 2 is 2,500 (at step 19,730,496); the median return of its
+  last quarter is 400. PPO seed 3 finds only 3 rooms, and the median return of its last
+  quarter is 0.
+- RND seed 3 is slow for three quarters (508 in quarter 3) and then jumps to 3,217; its best
+  episode has 6,600. RND seed 2 finds the most rooms (14) but has the lowest RND return.
+
+**Observations:**
+- In return and in rooms found, every RND seed is above every PPO seed: the lowest RND return
+  is 1,383 and the highest PPO return 346; RND finds 9 to 14 rooms, PPO 3 to 6.
+- The seeds differ a lot (RND: 1,383 to 3,217), and there are three of them. The poster plot
+  shows the mean and its standard error for this reason.
+- The runs are short (about 4% of the paper's 1.97 billion frames). They show that the port
+  behaves in the direction the paper describes; they do not reproduce the paper's final scores.
+- Poster outputs, written by `plot_poster.py`: `results/poster_montezuma_se.png` and
+  `results/montezuma_results.md`.
+
+---
+
+## 2026-12-14: RoomChain N = 3, seeds 4 and 5 (`report_chain_n3_*`), and the result over 5 seeds
+
+**Question:** do two more seeds per method confirm the 3-seed result of 2026-12-13: RND solves
+the 3-room chain, PPO does not?
+
+**Code:** not recorded in the run files. The stored arguments are the same as in the runs of
+2026-12-13 except for the seed. Which commit the clone on Renku had, and whether it had
+uncommitted changes: not recorded.
+**Machine:** a Renku session (Linux; the log files say `device: cuda`). GPU type and session
+size: not recorded. Run folders: `chain_seeds45_rnd` and `chain_seeds45_ppo` next to the repo,
+copied into `runs/` and `checkpoints/`. The two RND runs ran one after the other, the two PPO
+runs at the same time.
+
+**Commands** (rebuilt from the hyperparameters stored in TensorBoard; the same as on
+2026-12-13):
+
+```
+# RND, seeds 4 and 5
+uv run python ppo_rnd.py --env-id RoomChain-v0 --mg-num-rooms 3 --num-envs 32 --vector-mode sync \
+    --update-proportion 1.0 --mg-sticky-prob 0 --original-code --seed <s> \
+    --stop-after-iterations 1220 --exp-name report_chain_n3_rnd
+# PPO baseline, seeds 4 and 5
+uv run python ppo_rnd.py --env-id RoomChain-v0 --mg-num-rooms 3 --num-envs 32 --vector-mode sync \
+    --update-proportion 1.0 --mg-sticky-prob 0 --original-code --int-coef 0 --seed <s> \
+    --stop-after-iterations 1220 --exp-name report_chain_n3_ppo
+```
+
+**Results** (TensorBoard, whole run; times on the laptop clock, CET; measures as defined in the
+entry of 2026-12-06 on the `scale_*` runs; all four runs finished and have one TensorBoard
+file and `resume` = None):
+
+| run | seed | started, last logged | steps (iterations) | success rate, last 10% of steps | furthest room reached | solved at | above 90% to the end from | entropy first | entropy last |
+|---|---|---|---|---|---|---|---|---|---|
+| RND `report_chain_n3_rnd` | 4 | 07:05, 08:02 | 4,997,120 (1,220) | 0.997 | 3 of 3 | 2.0M | 2.0M | 1.945 | 0.815 |
+| RND `report_chain_n3_rnd` | 5 | 08:02, 08:56 | 4,997,120 (1,220) | 0.999 | 3 of 3 | 1.9M | 3.0M | 1.940 | 0.846 |
+| PPO `report_chain_n3_ppo` | 4 | 10:46, 11:45 | 4,997,120 (1,220) | 0.000 | 2 of 3 | not solved | – | 1.946 | 1.946 |
+| PPO `report_chain_n3_ppo` | 5 | 10:46, 11:45 | 4,997,120 (1,220) | 0.000 | 2 of 3 | not solved | – | 1.946 | 1.946 |
+
+| run | seed | episodes | successes | first success (step) | mean episode length, last 10% (shortest path 29) | cells reached | scored frames in rooms 1, 2, 3 |
+|---|---|---|---|---|---|---|---|
+| RND | 4 | 95,944 | 79,378 | 1,315,456 | 37.9 | 77 of 77 | 54.0%, 30.9%, 15.1% |
+| RND | 5 | 90,689 | 75,272 | 862,176 | 40.2 | 77 of 77 | 55.4%, 26.1%, 18.5% |
+| PPO | 4 | 41,632 | 0 | none | 120.0 (the limit) | 52 of 77 | 4,980,425; 16,695; 0 |
+| PPO | 5 | 41,632 | 0 | none | 120.0 (the limit) | 51 of 77 | 4,978,111; 19,009; 0 |
+
+The PPO runs reach room 2 in 1.4% (seed 4) and 1.5% (seed 5) of their episodes and never enter
+room 3. Speed at the end: 1,420 to 1,530 steps per second (laptop runs: 460 to 770).
+
+**Unusual:** RND seed 5 has its first success at 0.86M steps but passes 90% only at 1.9M, and
+it has one window below 90% afterwards (0.89 at 2.9M steps). Nothing else.
+
+**All five seeds** (seeds 1 to 3: entries of 2026-12-06 and 2026-12-13; RND seed 1 is
+`scale_n3_rnd`):
+
+| | seed 1 | seed 2 | seed 3 | seed 4 | seed 5 |
+|---|---|---|---|---|---|
+| RND, solved at | 1.0M | 1.3M | 3.2M | 2.0M | 1.9M |
+| RND, success rate in the last 10% of steps | 0.982 | 1.000 | 0.999 | 0.997 | 0.999 |
+| PPO, successes | 0 | 0 | 0 | 0 | 0 |
+| PPO, furthest room reached | 2 | 2 | 3 | 2 | 2 |
+
+Share of episodes in the last 10% of steps, mean of 5 seeds (`results/chain_n3_reach.md`):
+
+| | reached room 2 | reached room 3 | reached the goal |
+|---|---|---|---|
+| RND | 99.9% | 99.6% | 99.6% |
+| PPO | 1.4% | 0.0% | 0.0% |
+
+**Observations:**
+- RND solves the 3-room chain in 5 of 5 seeds, between 1.0M and 3.2M steps. Seed 1 lost the
+  solution from 3.8M to 4.6M steps and found it again (entry of 2026-12-06).
+- PPO has no success in 5 of 5 seeds: 0 of 208,160 episodes. It reaches room 2 in about 1.4%
+  of its episodes, and room 3 in one episode (seed 3). Its policy stays uniform.
+- The two Renku seeds behave as the three laptop seeds do.
+
+**Poster outputs** (2026-12-14), all written by `plot_poster.py` from the run folders in
+`runs/`:
+- `results/poster_montezuma_se.png` (3 seeds) and `results/poster_chain_n3_se_5seeds.png`
+  (5 seeds): training is split into 40 equal step intervals; per seed, the values of all
+  episodes that end in an interval are averaged; the line is the mean over the seeds and the
+  band is the mean plus and minus the standard error (sample standard deviation with n − 1,
+  divided by √n).
+- `results/poster_chain_n3.png`: the same RoomChain runs with one thin line per seed
+  (100,000-step windows).
+- `results/montezuma_results.md`, `results/chain_n3_reach.md`; all RoomChain runs are in
+  `results/chain_results.md`.
+- Check against the numbers on the poster: Montezuma 2,385 and 245, rooms 11.7 and 4.7;
+  RoomChain 99.9% / 99.6% / 99.6% and 1.4% / 0.0% / 0.0%; PPO 0 successes in 208,160 episodes.
+  All agree. The two `_se` plots were compared with the poster's plots by eye only.
