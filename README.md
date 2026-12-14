@@ -17,8 +17,9 @@ natively on Windows, macOS and Linux. The same script also trains on small grid 
 | `compare_runs.py` | plots learning curves of two groups of runs (e.g. reference vs. port) |
 | `same_scalars.py` | checks that two runs logged identical values (used to show that a code change leaves training unchanged) |
 | `save_minigrid_frames.py` | saves sample frames of the grid worlds to `results/minigrid_frames/` |
+| `plot_poster.py` | writes the poster plots and tables of the final runs (Montezuma's Revenge, 3-room RoomChain) from `runs/` to `results/` |
 | `experiment_log.md` | one entry per run or check: date, code version, command, result |
-| `results/` | saved plots of early Atari pilot runs, and the grid-world sample frames |
+| `results/` | result tables and poster plots of the final runs, saved plots of early Atari pilot runs, and the grid-world sample frames |
 | `tests/` | tests for the environments, the networks, the RND parts and the training loop (`uv run pytest`) |
 | `reference/` | the **unmodified** CleanRL script `ppo_rnd_envpool.py` with its own environment (Linux/WSL only) |
 | `pyproject.toml`, `uv.lock` | the packages we need and their exact versions (read by uv) |
@@ -389,7 +390,24 @@ RoomChain with 2 rooms, 3M steps, one seed): RND solves the task from about 1.1M
 the PPO baseline never reaches the goal. They are pilots: one seed each. See
 `experiment_log.md`.
 
-Atari: the runs on commit `8b26e1d` (32 envs) are pilots, before the fix. With all new flags
+Final runs, all with the report configuration (commands and details in `experiment_log.md`):
+
+- **RoomChain with 3 rooms**, 5M steps, 5 seeds per method (`scale_n3_rnd`,
+  `report_chain_n3_rnd`, `report_chain_n3_ppo`): RND solves the task in 5 of 5 seeds, between
+  1.0M and 3.2M steps. The PPO baseline reaches the goal in 0 of its 208,160 episodes. Tables:
+  `results/chain_results.md` (all RoomChain runs) and `results/chain_n3_reach.md`.
+- **Montezuma's Revenge**, 20.48M steps (5,000 iterations, 32 envs), 3 seeds per method
+  (`report_rnd`, `report_ppo`): mean return over the last 25% of the steps 2,385 for RND and
+  245 for PPO; rooms found 11.7 and 4.7 (means of 3 seeds). These are short runs: about 4% of
+  the 1.97 billion frames the paper uses for most experiments. They are not a reproduction of
+  its final scores.
+  Table: `results/montezuma_results.md`.
+- **Plots:** `uv run python plot_poster.py` reads the run folders in `runs/` and writes the
+  poster plots (`results/poster_montezuma_se.png`, `results/poster_chain_n3_se_5seeds.png`)
+  and the two tables above. `runs/` is git-ignored, so the run folders must be copied there
+  first.
+
+Atari: the earlier runs on commit `8b26e1d` (32 envs) are pilots, before the fix. With all new flags
 off, the code trains exactly as `8b26e1d`: `same_scalars.py` found all logged values identical
 (last checked on commit `a96c4c7`, see `experiment_log.md`). Repeat the check after every
 change to `ppo_rnd.py`, `rnd.py` or `atari_env.py`.
