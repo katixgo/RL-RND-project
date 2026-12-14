@@ -155,6 +155,18 @@ class Args:
     """RoomChain-v0: floor tiles per room (default 6)"""
     mg_room_max_shared: Optional[int] = None
     """RoomChain-v0: most tile cells any two rooms may share (default 2); limits N, see room_chain.max_rooms"""
+    mg_reward_every: Optional[int] = None
+    """RoomChain-v0: also reward opening every k-th door (1 = every door); 0 = reward at the goal only (default)"""
+    mg_keys: Optional[bool] = None
+    """RoomChain-v0: doors are locked, and each one's key lies in the room before it (default False)"""
+    mg_key_rewards: Optional[bool] = None
+    """RoomChain-v0: reward for finding a key, needs --mg-keys True (default False)"""
+    mg_subgoal_reward: Optional[float] = None
+    """RoomChain-v0: size of each door / key reward (default 0.5; the goal pays 1)"""
+    mg_detours: Optional[int] = None
+    """RoomChain-v0: number of chain rooms with a dead end attached (default 0); never rewarded"""
+    mg_detour_depth: Optional[int] = None
+    """RoomChain-v0: rooms per dead end (default 1)"""
 
     # PORT: checkpointing
     checkpoint_dir: str = "checkpoints"
@@ -270,7 +282,7 @@ def finished_games(infos: dict):
 # PORT: flags that only one environment family reads. Giving one for the other family is an
 # error, so that the logged settings always match what the run actually did.
 ATARI_ONLY_FLAGS = ("episodic_life", "max_episode_steps", "noop_max", "fire_reset", "stack_padding")
-ROOMCHAIN_ONLY_FLAGS = ("mg_num_rooms", "mg_steps_per_room", "mg_room_tiles", "mg_room_max_shared")
+ROOMCHAIN_ONLY_FLAGS = tuple("mg_" + field for field in minigrid_env.ROOM_FIELDS)
 MINIGRID_ONLY_FLAGS = ("mg_sticky_prob", "mg_bonus_window") + ROOMCHAIN_ONLY_FLAGS
 
 
@@ -397,10 +409,7 @@ if __name__ == "__main__":
         env_config = minigrid_env.make_config(
             args.env_id,
             sticky_prob=args.mg_sticky_prob,
-            num_rooms=args.mg_num_rooms,
-            steps_per_room=args.mg_steps_per_room,
-            room_tiles=args.mg_room_tiles,
-            room_max_shared=args.mg_room_max_shared,
+            **{field: getattr(args, "mg_" + field) for field in minigrid_env.ROOM_FIELDS},
         )
         env_label = "MiniGrid"
     else:

@@ -9,3 +9,5 @@ runs/
 checkpoints/
 wandb/
 videos/
+logs/
+runs_aborted/

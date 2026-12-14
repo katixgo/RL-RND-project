@@ -16,7 +16,7 @@ import minigrid  # registers the MiniGrid-* env ids with gymnasium
 import numpy as np
 
 import room_chain  # registers RoomChain-v0 with gymnasium
-from room_chain import ROOMCHAIN_ID
+from room_chain import ROOMCHAIN_ID, RoomChainEnv
 
 cv2.setNumThreads(1)  # one env per process; avoid oversubscribing CPU cores (as in atari_env.py)
 
@@ -78,7 +78,8 @@ def agent_on_goal(env: gym.Env) -> bool:
     return cell is not None and cell.type == "goal"
 
 class GoalReward(gym.Wrapper):
-    """Reward 1 when the agent reaches the goal, 0 otherwise.
+    """Reward 1 when the agent reaches the goal, 0 otherwise; plus RoomChain's door and key rewards
+    if they are turned on (info["subgoal_reward"], see room_chain.py).
 
     Replaces MiniGrid's step-discounted reward 1 - 0.9 * step_count / max_steps, which would
     depend on the episode limit. MiniGrid's reward is kept in info["minigrid_reward"].
@@ -88,7 +89,7 @@ class GoalReward(gym.Wrapper):
         obs, reward, terminated, truncated, info = self.env.step(action)
         at_goal = terminated and agent_on_goal(self.env)
         info["minigrid_reward"] = float(reward)
-        return obs, 1.0 if at_goal else 0.0, terminated, truncated, info
+        return obs, (1.0 if at_goal else 0.0) + info.get("subgoal_reward", 0.0), terminated, truncated, info
 
 class StickyAction(gym.Wrapper):
     """With probability `prob`, execute the previously executed action instead of the chosen one.
@@ -160,6 +161,13 @@ def room_map(grid) -> np.ndarray:
     return rooms
 
 
+def room_numbers(env: gym.Env) -> np.ndarray:
+    """Room number of every cell: RoomChain's own numbering (chain rooms first, then detours), or
+    room_map for every other env."""
+    base = env.unwrapped
+    return base.room_numbers() if isinstance(base, RoomChainEnv) else room_map(base.grid)
+
+
 class EpisodeStats(gym.Wrapper):
     """Episode statistics in `info`, read by ppo_rnd.finished_games and minigrid_logging.py.
 
@@ -169,13 +177,18 @@ class EpisodeStats(gym.Wrapper):
       "success"        1 if the episode terminated with the agent on a goal cell, else 0
                        (independent of the reward, so other rewards or penalties don't count),
       "cells"          number of distinct cells the agent stood on (start cell included),
-      "furthest_room"  highest room number reached (see room_map).
+      "furthest_room"  highest room number reached (see room_numbers); RoomChain: of the chain,
+      "detour_steps"   only for RoomChain with detours: steps that ended in a detour room.
     In MiniGrid every episode end is a full game end (no lives).
     """
 
     def reset(self, *, seed=None, options=None):
         obs, info = self.env.reset(seed=seed, options=options)
-        self._rooms = room_map(self.env.unwrapped.grid)
+        self._rooms = room_numbers(self.env)
+        base = self.env.unwrapped
+        self._has_detours = isinstance(base, RoomChainEnv) and base.detours > 0
+        self._chain_rooms = base.num_rooms if isinstance(base, RoomChainEnv) else int(self._rooms.max())
+        self._detour_steps = 0
         self._return = 0.0
         self._length = 0
         pos = self._agent_pos()
@@ -190,7 +203,11 @@ class EpisodeStats(gym.Wrapper):
         self._length += 1
         pos = self._agent_pos()
         self._cells.add(pos)
-        self._furthest_room = max(self._furthest_room, int(self._rooms[pos]))
+        room = int(self._rooms[pos])
+        if room <= self._chain_rooms:
+            self._furthest_room = max(self._furthest_room, room)
+        else:
+            self._detour_steps += 1
         info["agent_pos"] = np.array(pos)
         if terminated or truncated:
             info["episode"] = {
@@ -200,6 +217,8 @@ class EpisodeStats(gym.Wrapper):
                 "cells": len(self._cells),
                 "furthest_room": self._furthest_room,
             }
+            if self._has_detours:
+                info["episode"]["detour_steps"] = self._detour_steps
         return obs, reward, terminated, truncated, info
 
     def _agent_pos(self) -> tuple[int, int]:
@@ -222,8 +241,20 @@ class MiniGridConfig:
     """RoomChain: floor tiles per room (--mg-room-tiles)"""
     room_max_shared: int | None = None
     """RoomChain: most tile cells any two rooms share (--mg-room-max-shared)"""
+    reward_every: int | None = None
+    """RoomChain: every how many doors one pays a reward, 0 = none (--mg-reward-every)"""
+    keys: bool | None = None
+    """RoomChain: locked doors, one key per door (--mg-keys)"""
+    key_rewards: bool | None = None
+    """RoomChain: reward for finding a key (--mg-key-rewards)"""
+    subgoal_reward: float | None = None
+    """RoomChain: size of each door / key reward (--mg-subgoal-reward)"""
+    detours: int | None = None
+    """RoomChain: number of dead ends (--mg-detours)"""
+    detour_depth: int | None = None
+    """RoomChain: rooms per dead end (--mg-detour-depth)"""
 
-ROOM_FIELDS = ("num_rooms", "steps_per_room", "room_tiles", "room_max_shared")
+ROOM_FIELDS = tuple(room_chain.DEFAULTS)
 
 def make_config(env_id: str, **overrides) -> MiniGridConfig:
     """MiniGridConfig with every override that is not None applied (as atari_env.make_config).

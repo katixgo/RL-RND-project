@@ -2,7 +2,7 @@
 
 Three kinds of statistics, written to TensorBoard under "minigrid/":
 - per episode (from the env's info["episode"]): success, length, distinct cells visited,
-  furthest room reached;
+  furthest room reached; RoomChain with detours: share of the steps spent in detour rooms;
 - over training: share of reachable cells ever visited, number of rooms ever visited, global
   step of the first success;
 - intrinsic bonus vs. visit count, per cell: the cumulative visit count n(s) and the mean raw
@@ -39,7 +39,7 @@ from collections import deque
 
 import numpy as np
 
-from minigrid_env import MiniGridConfig, make_env, room_map
+from minigrid_env import MiniGridConfig, make_env, room_numbers
 
 DEFAULT_BONUS_WINDOW = 10
 
@@ -110,7 +110,7 @@ class MiniGridLogger:
         # The layout is the same in every episode and env, so one env shows it.
         env = make_env(env_id, config)
         env.reset(seed=0)
-        self.rooms = room_map(env.unwrapped.grid)  # room number per cell, 0 = wall
+        self.rooms = room_numbers(env)  # room number per cell, 0 = wall
         env.close()
         self.reachable = self.rooms > 0
         self.visits = np.zeros(self.rooms.shape, dtype=np.int64)  # n(s): frames RND scored per cell
@@ -154,6 +154,9 @@ class MiniGridLogger:
             writer.add_scalar("minigrid/episode_length", ep["l"][i], global_step)
             writer.add_scalar("minigrid/episode_cells", ep["cells"][i], global_step)
             writer.add_scalar("minigrid/episode_furthest_room", ep["furthest_room"][i], global_step)
+            if "detour_steps" in ep:
+                share = ep["detour_steps"][i] / ep["l"][i]
+                writer.add_scalar("minigrid/episode_detour_share", share, global_step)
             if ep["success"][i] and self.first_success_step is None:
                 self.first_success_step = global_step
                 writer.add_scalar("minigrid/first_success_step", global_step, global_step)

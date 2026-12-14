@@ -10,6 +10,7 @@ natively on Windows, macOS and Linux.
 | `ppo_rnd.py` | the training script (PPO + RND). Every change to the original is marked `PORT:` |
 | `rnd.py` | the RND parts, independent of PPO (networks, observation and intrinsic-reward normalization, intrinsic reward, predictor loss), so that other algorithms (e.g. DQN) can use them |
 | `atari_env.py` | the Atari environments (preprocessing, `paper` / `cleanrl` presets, room tracking) |
+| `experiments.py` | the RoomChain experiments: runs them, makes the result table and plots (section 2, "RoomChain experiments") |
 | `compare_runs.py` | plots learning curves of two groups of runs (e.g. reference vs. port) |
 | `tests/` | tests for the environments and the RND parts (`uv run pytest`) |
 | `reference/` | the **unmodified** CleanRL script `ppo_rnd_envpool.py` with its own environment (Linux/WSL only) |
@@ -326,6 +327,39 @@ configuration"). Earlier grid-world runs fall into two groups, and neither count
 Atari: the runs on commit `8b26e1d` (32 envs) are pilots, before the fix. With all new flags
 off, the code is meant to train exactly as `8b26e1d`. `same_scalars.py` checks this; see
 experiment_log.md for the last check.
+
+#### RoomChain experiments (`experiments.py`)
+
+Each experiment changes one feature from easy to hard and keeps everything else fixed, to show
+how RND's performance changes with it. The default is RND only with one seed (8 runs);
+`--seeds 1 2 3` and `--algos rnd ppo` add seeds and the PPO baseline.
+
+| Experiment | What changes | Levels (easy to hard) |
+|---|---|---|
+| `sparsity` | where the extrinsic reward is (4 rooms) | every door, every 2nd door, goal only |
+| `sequence` | number of rooms (goal only) | 2, 3, 4, 8 |
+| `detour` | useless rooms beside the 4-room chain (goal only) | 0, 4, 12 |
+| `detour_rewarded` (optional) | as `detour`, with a reward at every door | 0, 4, 12 |
+| `keys` (optional) | where the extrinsic reward is (4 rooms, locked doors) | doors + keys, doors, goal only |
+
+```bash
+uv run python experiments.py list                        # all runs and an estimate of the time
+uv run python experiments.py run --suite sequence        # one experiment (default: the first three)
+uv run python experiments.py run --index 0               # one run of the list, e.g. a cluster job
+uv run python experiments.py report                      # table, CSV and plots in results/experiments/
+```
+
+`--steps` is 5,000,000 by default. Give `list`, `run` and `report` the same options. `run` skips finished runs and resumes interrupted ones.
+
+- Rewards: the goal pays 1, a rewarded door or key 0.5 (`--mg-subgoal-reward`), once per episode.
+- The episode limit is 40 steps x the rooms of the chain. Useless rooms don't extend it.
+- A useless room is a dead end below the chain; 12 means 4 dead ends of 3 stacked rooms.
+- `report` measures over the last 10% of the training steps, and adds `learning_speed` (success
+  rate averaged over the whole training), which still separates levels that all end at 100%.
+  If an easy and a hard level both stay at 0, the runs were too short (`--steps`).
+
+New flags: `--mg-reward-every`, `--mg-subgoal-reward`, `--mg-keys`, `--mg-key-rewards`,
+`--mg-detours`, `--mg-detour-depth` (all off by default; see `--help`).
 
 #### MiniGrid statistics (`minigrid/...`, MiniGrid env ids only; see `minigrid_logging.py`)
 
