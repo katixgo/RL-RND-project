@@ -123,8 +123,6 @@ log bonus vs. log n: negative = the same, -0.5 for 1/sqrt(n)):
 
 ## 2026-12-05: finding, the last frame of an episode is scored but never trained on
 
-**Found by:** Kati, in the `.npz` files of `sanity_rnd_det`. Confirmed in the code.
-
 **Data** (`minigrid_cells_*.npz`, raw intrinsic reward per cell):
 
 | run, iteration | goal (6,6): visits | goal: mean bonus | other visited cells: median of the window mean | max |
