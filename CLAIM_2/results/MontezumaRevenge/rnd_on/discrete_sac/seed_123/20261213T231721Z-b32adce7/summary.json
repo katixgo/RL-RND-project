@@ -1,0 +1,60 @@
+{
+  "algorithm": "discrete_sac",
+  "rnd": true,
+  "seed": 123,
+  "device": "cuda",
+  "transitions": 2000000,
+  "planned_transitions": 2000000,
+  "warmup_transitions": 4096,
+  "learning_transitions": 1995904,
+  "unique_rooms": 2,
+  "emulator_frames": 7998394,
+  "stream_transitions": [
+    500000,
+    500000,
+    500000,
+    500000
+  ],
+  "episodes": 1135,
+  "max_return": 400.0,
+  "mean_return": 0.6167400881057269,
+  "first_positive_reward": 29340,
+  "first_positive_reward_warmup": false,
+  "first_new_room": 306166,
+  "rl_updates": 1481931,
+  "learner_updates": 493977,
+  "evaluation_transitions": 400871,
+  "eval_seconds": 620.5178127590043,
+  "checkpoint_seconds": 58.886172630991496,
+  "wall_seconds": 11978.824944644002,
+  "vector_calls": 500000,
+  "training_seconds": 11299.420959254006,
+  "sps": 177.00022038404,
+  "fps": 707.8587503591917,
+  "rl_updates_per_transition": 0.7409655,
+  "coverage_auc": 1.846917,
+  "coverage_events": [
+    [
+      0,
+      1
+    ],
+    [
+      306166,
+      2
+    ]
+  ],
+  "emulator_frame_source": "ale_episode_frame_delta",
+  "rnd_updates": 3898,
+  "rnd_samples": 498944,
+  "rnd_samples_per_transition": 0.249472,
+  "last_loss": 0.000182487623533234,
+  "last_evaluation_step": 2000000,
+  "replay_capacity": 50000,
+  "replay_allocated_bytes": 2823900000,
+  "checkpoint_exists": true,
+  "policy_checkpoint_exists": true,
+  "last_committed_checkpoint_step": 2000000,
+  "error": null,
+  "peak_process_rss_bytes": 4550967296,
+  "status": "completed"
+}

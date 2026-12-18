@@ -1,0 +1,20 @@
+# Local implementation validation only; pass --algo and --rnd/--no-rnd.
+# Deliberately separate from the finalized per-algorithm schedules.
+seed: 9001
+total_timesteps: 10000
+num_envs: 4
+warmup: 256
+learning_starts: 256
+replay_capacity: 2048
+batch_size: 32
+train_frequency: 32
+target_frequency: 256
+rollout_steps: 64
+ppo_epochs: 2
+rnd_interval: 256
+rnd_batch_size: 64
+eval_interval: 5000
+eval_episodes: 1
+log_interval: 512
+checkpoint_interval: 5000
+checkpoint_replay: false

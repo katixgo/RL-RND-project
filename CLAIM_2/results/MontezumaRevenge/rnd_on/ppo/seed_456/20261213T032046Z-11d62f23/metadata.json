@@ -1,0 +1,99 @@
+{
+  "algorithm": "ppo",
+  "rnd": true,
+  "seed": 42,
+  "env_id": "ALE/MontezumaRevenge-v5",
+  "run_id": "20261213T032046Z-11d62f53",
+  "status": "completed",
+  "started_at": "2026-12-13T03:20:47.539737+00:00",
+  "git_commit": "505be1fa45afb0b5219f086b74abd2b6a4d2d60f",
+  "git_dirty_tracked": false,
+  "source_sha256": "1e28537716b672e2f115ef07b96c983e9cef0fbb1e9864e9f431f7d7f9ba91a9",
+  "cpu": "AMD EPYC 7V12 64-Core Processor",
+  "python": "3.11.18",
+  "platform": "Linux-6.18.57-talos-x86_64-with-glibc2.39",
+  "device": "cuda",
+  "torch": "2.7.1+cu126",
+  "torch_cuda": "12.6",
+  "gpu": "Tesla T4",
+  "packages": {
+    "gymnasium": "1.2.2",
+    "ale-py": "0.11.2",
+    "numpy": "2.2.6",
+    "opencv-python-headless": "4.12.0.88",
+    "tensorboard": "2.20.0",
+    "PyYAML": "6.0.3",
+    "pandas": "2.3.3",
+    "matplotlib": "3.10.8"
+  },
+  "evaluation_seeds": [
+    8132700,
+    8132701,
+    8132702,
+    8132703,
+    8132704
+  ],
+  "environment": {
+    "frameskip_ale": 1,
+    "action_repeat": 4,
+    "stack": 4,
+    "sticky_probability": 0.25,
+    "noops": 0,
+    "life_loss_terminal": false,
+    "full_action_space": false,
+    "episode_cap_frames": 18000,
+    "raw_rewards_for_reporting": true,
+    "training_clip": [
+      -1,
+      1
+    ],
+    "position_metric": "disabled_unvalidated"
+  },
+  "resume_checkpoint": null,
+  "action_count": 18,
+  "action_meanings": [
+    "NOOP",
+    "FIRE",
+    "UP",
+    "RIGHT",
+    "LEFT",
+    "DOWN",
+    "UPRIGHT",
+    "UPLEFT",
+    "DOWNRIGHT",
+    "DOWNLEFT",
+    "UPFIRE",
+    "RIGHTFIRE",
+    "LEFTFIRE",
+    "DOWNFIRE",
+    "UPRIGHTFIRE",
+    "UPLEFTFIRE",
+    "DOWNRIGHTFIRE",
+    "DOWNLEFTFIRE"
+  ],
+  "stream_seeds": [
+    3329053876,
+    1849681246,
+    2821847582,
+    3709421164
+  ],
+  "final_checkpoint_history": {
+    "step": 2000000,
+    "history_bytes": {
+      "metrics": 893205,
+      "episodes": 389799,
+      "evaluations": 14432,
+      "segments": 90
+    },
+    "counters": {
+      "rl_updates": 62372,
+      "learner_updates": 3899,
+      "evaluation_transitions": 206406,
+      "eval_seconds": 350.6224578440015,
+      "checkpoint_seconds": 32.09475399999974,
+      "wall_seconds": 4085.8737741590003,
+      "vector_calls": 500000
+    }
+  },
+  "ended_at": "2026-12-13T04:28:52.817995+00:00"
+}
