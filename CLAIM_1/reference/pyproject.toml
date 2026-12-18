@@ -1,0 +1,23 @@
+# Separate environment for the unmodified CleanRL reference script (ppo_rnd_envpool.py).
+# envpool only ships Linux wheels: use Linux or WSL2 (see README, "Verification").
+# Versions are CleanRL's own pins (cleanrl/requirements/requirements-envpool.txt).
+[project]
+name = "cleanrl-reference"
+version = "0.1.0"
+requires-python = "==3.10.*"
+dependencies = [
+    "dm-env==1.6",
+    "envpool==0.6.6",
+    "gym==0.23.1",
+    "numpy==1.24.4",
+    "protobuf==3.20.3",
+    "setuptools==67.7.2",
+    "tensorboard==2.11.2",
+    "torch==2.4.1",
+    "tyro==0.5.10",
+    "wandb==0.13.11",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]

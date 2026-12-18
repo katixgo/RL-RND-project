@@ -1,0 +1,15 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+.venv/
+reference/.venv/
+
+# Experiment outputs
+runs/
+checkpoints/
+wandb/
+videos/
+EXPERIMENT_PLAN.md
+commit_message.txt
+pilot*.log
+*.zip

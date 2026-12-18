@@ -1,0 +1,3 @@
+# Store text files with LF in the repo, whatever OS checks them out.
+* text=auto
+*.sh text eol=lf

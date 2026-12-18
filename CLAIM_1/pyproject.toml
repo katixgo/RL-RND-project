@@ -1,0 +1,49 @@
+[project]
+name = "rl-rnd-project"
+version = "0.1.0"
+description = "Port of CleanRL's PPO+RND (Burda et al., 2019) to gymnasium + ale-py"
+readme = "README.md"
+# One Python version that every dependency (torch, ale-py, gymnasium, ...) ships wheels for.
+requires-python = "==3.12.*"
+# Direct dependencies are pinned exactly; uv.lock pins everything else.
+dependencies = [
+    "ale-py==0.12.1",
+    "gymnasium==1.4.0",
+    "minigrid==3.3.0",
+    "numpy==2.5.5",
+    "opencv-python-headless==5.1.0.95",
+    "tensorboard==2.21.0",
+    "torch==2.14.1",
+    "tyro==1.0.17",
+    "wandb==0.31.2",
+]
+
+[dependency-groups]
+dev = ["matplotlib==3.11.2", "pytest==9.2.0"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+# Quick suite (no training runs): uv run pytest -m "not slow"
+markers = ["slow: starts short ppo_rnd.py training runs"]
+
+[tool.uv]
+# Only resolve for the platforms the team uses (keeps uv.lock small and checkable).
+environments = [
+    "sys_platform == 'win32' and platform_machine == 'AMD64'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+# PyTorch: CUDA build on Windows/Linux (also runs on CPU-only machines),
+# standard PyPI build on macOS (includes Apple MPS support).
+# To use a different CUDA version, change the index URL below (see README).
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu126", marker = "sys_platform == 'win32' or sys_platform == 'linux'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
